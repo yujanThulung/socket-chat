@@ -12,7 +12,8 @@ import { Server, Socket } from 'socket.io';
 
 @WebSocketGateway({
   cors: {
-    origin: 'http://localhost:5173',
+    origin: '*',
+    methods: ['GET', 'POST'],
   },
 })
 export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
