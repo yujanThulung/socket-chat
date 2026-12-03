@@ -71,7 +71,6 @@ const App = () => {
   } | null>(null);
   const [copiedId, setCopiedId] = useState(false);
   const [callStatus, setCallStatus] = useState<CallStatus>("idle");
-  const [isMuted, setIsMuted] = useState(false);
 
   const activeRef = useRef(active);
   const pendingGlobal = useRef<string[]>([]);
