@@ -893,6 +893,34 @@
   }
 }
 
+.call-button {
+  padding: 8px 14px;
+  border: none;
+  border-radius: 8px;
+  background: #2563eb;
+  color: white;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.call-button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.call-button--cancel {
+  background: #dc2626;
+}
+
+.call-button--cancel:hover {
+  background: #b91c1c;
+}
+
+.call-actions {
+  display: flex;
+  gap: 8px;
+}
+
 @media (max-width: 480px) {
   .connection__id,
   .copy-id span,

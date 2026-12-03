@@ -1,4 +1,3 @@
-
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import {
@@ -17,6 +16,7 @@ import "./App.css";
 
 type ConnectionStatus = "connecting" | "connected" | "disconnected";
 type TargetStatus = "idle" | "checking" | "online" | "offline";
+type CallStatus = "idle" | "outgoing" | "incoming" | "connected";
 
 interface Message {
   id: string;
@@ -54,10 +54,12 @@ const App = () => {
   const [socketId, setSocketId] = useState("");
   const [active, setActive] = useState(GLOBAL_KEY);
   const [rooms, setRooms] = useState<string[]>([]);
-  const [conversations, setConversations] = useState<Record<string, Message[]>>({
-    [GLOBAL_KEY]: [],
-    [PRIVATE_KEY]: [],
-  });
+  const [conversations, setConversations] = useState<Record<string, Message[]>>(
+    {
+      [GLOBAL_KEY]: [],
+      [PRIVATE_KEY]: [],
+    },
+  );
   const [unread, setUnread] = useState<Record<string, number>>({});
   const [draft, setDraft] = useState("");
   const [roomDraft, setRoomDraft] = useState("");
@@ -68,6 +70,8 @@ const App = () => {
     online: boolean;
   } | null>(null);
   const [copiedId, setCopiedId] = useState(false);
+  const [callStatus, setCallStatus] = useState<CallStatus>("idle");
+  const [isMuted, setIsMuted] = useState(false);
 
   const activeRef = useRef(active);
   const pendingGlobal = useRef<string[]>([]);
@@ -184,6 +188,23 @@ const App = () => {
       });
     };
 
+    const handleIncomingCall = (data: { callerSocketId: string }) => {
+      console.log("Incoming call from:", data.callerSocketId);
+
+      setCallStatus("incoming");
+      setTargetSocketId(data.callerSocketId);
+    };
+
+    const handleCallAccepted = (data: { receiverSocketId: string }) => {
+      console.log("Call accepted by:", data.receiverSocketId);
+      setCallStatus("connected");
+    };
+
+    const handleCallRejected = (data: { receiverSocketId: string }) => {
+      console.log("Call rejected by:", data.receiverSocketId);
+      setCallStatus("idle");
+    };
+
     socket.on("connect", onConnect);
     socket.on("disconnect", onDisconnect);
     socket.on("connect_error", onConnectError);
@@ -192,6 +213,9 @@ const App = () => {
     socket.on("joined_room", onJoinedRoom);
     socket.on("left_room", onLeftRoom);
     socket.on("room_message_received", onRoomMessage);
+    socket.on("incoming_call", handleIncomingCall);
+    socket.on("call_accepted", handleCallAccepted);
+    socket.on("call_rejected", handleCallRejected);
 
     if (socket.connected) onConnect();
     else socket.connect();
@@ -205,6 +229,10 @@ const App = () => {
       socket.off("joined_room", onJoinedRoom);
       socket.off("left_room", onLeftRoom);
       socket.off("room_message_received", onRoomMessage);
+      socket.off("incoming_call", handleIncomingCall);
+      socket.off("call_accepted", handleCallAccepted);
+      socket.off("call_rejected", handleCallRejected);
+
       socket.disconnect();
     };
   }, [appendMessage]);
@@ -617,12 +645,79 @@ const App = () => {
                 aria-label="Recipient Socket ID"
               />
               {targetSocketId.trim() && (
-                <span className={`target-status target-status--${targetStatus}`}>
+                <span
+                  className={`target-status target-status--${targetStatus}`}
+                >
                   <span className="target-status__dot" />
                   {targetStatusText}
                 </span>
               )}
             </div>
+          )}
+
+          {isPrivate && (
+            <>
+              {callStatus === "idle" && (
+                <button
+                  className="call-button"
+                  onClick={() => {
+                    if (!targetSocketId.trim()) {
+                      alert("Please enter a recipient Socket ID.");
+                      return;
+                    }
+
+                    socket.emit("call_user", {
+                      targetSocketId: targetSocketId.trim(),
+                    });
+
+                    setCallStatus("outgoing");
+                  }}
+                >
+                  Audio Call
+                </button>
+              )}
+
+              {callStatus === "outgoing" && (
+                <button
+                  className="call-button call-button--cancel"
+                  onClick={() => setCallStatus("idle")}
+                >
+                  Cancel Call
+                </button>
+              )}
+
+              {callStatus === "incoming" && (
+                <div className="call-actions">
+                  <button
+                    className="call-button"
+                    onClick={() => {
+                      socket.emit("accept_call", {
+                        callerSocketId: targetSocketId,
+                      });
+                      setCallStatus("connected");
+                    }}
+                  >
+                    Accept
+                  </button>
+
+                  <button
+                    className="call-button call-button--cancel"
+                    onClick={() => {
+                      socket.emit("reject_call", {
+                        callerSocketId: targetSocketId,
+                      });
+                      setCallStatus("idle");
+                    }}
+                  >
+                    Reject
+                  </button>
+                </div>
+              )}
+
+              {callStatus === "connected" && (
+                <span className="call-status">Call accepted</span>
+              )}
+            </>
           )}
 
           {activeRoom && (
@@ -657,9 +752,7 @@ const App = () => {
               >
                 <span
                   className={`message__avatar ${
-                    message.author === "you"
-                      ? "message__avatar--you"
-                      : ""
+                    message.author === "you" ? "message__avatar--you" : ""
                   }`}
                 >
                   {message.author === "you" ? avatarLetter : "G"}
@@ -671,9 +764,7 @@ const App = () => {
                       {message.author === "you" ? displayName : "Guest"}
                     </strong>
                     <time>{timeFormatter.format(message.time)}</time>
-                    {message.echo && (
-                      <span className="message__tag">echo</span>
-                    )}
+                    {message.echo && <span className="message__tag">echo</span>}
                   </div>
                   <div className="message__bubble">{message.body}</div>
                 </div>
@@ -699,8 +790,7 @@ const App = () => {
               aria-label="Message"
               rows={1}
               disabled={
-                status !== "connected" ||
-                (isPrivate && !targetSocketId.trim())
+                status !== "connected" || (isPrivate && !targetSocketId.trim())
               }
             />
 

@@ -110,4 +110,35 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       message: data.message,
     });
   }
+
+  //Call 
+  @SubscribeMessage('call_user')
+  handleCallUser(
+    @MessageBody() data: { targetSocketId: string; },
+    @ConnectedSocket() client: Socket,
+  ) {
+    this.server.to(data.targetSocketId).emit('incoming_call', {
+      callerSocketId: client.id,
+    })
+  }
+
+  @SubscribeMessage('accept_call')
+  handleAcceptCall(
+    @MessageBody() data: { callerSocketId: string },
+    @ConnectedSocket() client: Socket,
+  ) {
+    this.server.to(data.callerSocketId).emit('call_accepted', {
+      calleeSocketId: client.id,
+    })
+  }
+
+  @SubscribeMessage('reject_call')
+  handleRejectCall(
+    @MessageBody() data: { callerSocketId: string },
+    @ConnectedSocket() client: Socket,
+  ) {
+    this.server.to(data.callerSocketId).emit('call_rejected', {
+      receiverSocketId: client.id,
+    });
+  }
 }
