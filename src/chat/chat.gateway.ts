@@ -1,0 +1,113 @@
+import {
+  ConnectedSocket,
+  MessageBody,
+  OnGatewayConnection,
+  OnGatewayDisconnect,
+  SubscribeMessage,
+  WebSocketGateway,
+  WebSocketServer,
+} from '@nestjs/websockets';
+
+import { Server, Socket } from 'socket.io';
+
+@WebSocketGateway({
+  cors: {
+    origin: 'http://localhost:5173',
+  },
+})
+export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
+  @WebSocketServer()
+  server!: Server;
+
+  // Connection events
+  handleConnection(client: Socket) {
+    console.log('Client connected:', client.id);
+  }
+
+  handleDisconnect(client: Socket) {
+    console.log('Client disconnected:', client.id);
+  }
+
+  // Check whether a pasted Socket ID belongs to a connected client
+  @SubscribeMessage('check_socket')
+  checkSocket(@MessageBody() targetSocketId: string) {
+    return {
+      online:
+        typeof targetSocketId === 'string' &&
+        this.server.sockets.sockets.has(targetSocketId),
+    };
+  }
+
+  // 1. Individual messaging (one specific client)
+  @SubscribeMessage('send_private_message')
+  handlePrivateMessage(
+    @MessageBody() data: { targetSocketId: string; message: string },
+    @ConnectedSocket() client: Socket,
+  ) {
+    console.log(
+      `Private message from ${client.id} to ${data.targetSocketId}:`,
+      data.message,
+    );
+    const delivered = this.server.sockets.sockets.has(data.targetSocketId);
+
+    this.server.to(data.targetSocketId).emit('private_message_received', {
+      senderSocketId: client.id,
+      message: data.message,
+    });
+
+    return { delivered };
+  }
+
+  // 2. Global messaging (all connected clients)
+  @SubscribeMessage('send_message')
+  handleMessage(@MessageBody() message: string) {
+    console.log('Global message:', message);
+
+    this.server.emit('message_received', {
+      message,
+    });
+  }
+
+  // 3. Join a room
+  @SubscribeMessage('join_room')
+  handleJoinRoom(
+    @MessageBody() room: string,
+    @ConnectedSocket() client: Socket,
+  ) {
+    client.join(room);
+
+    console.log(`${client.id} joined room: ${room}`);
+
+    client.emit('joined_room', {
+      room,
+      message: `You joined ${room}`,
+    });
+  }
+
+  // 4. Leave a room
+  @SubscribeMessage('leave_room')
+  handleLeaveRoom(
+    @MessageBody() room: string,
+    @ConnectedSocket() client: Socket,
+  ) {
+    client.leave(room);
+
+    console.log(`${client.id} left room: ${room}`);
+
+    client.emit('left_room', {
+      room,
+      message: `You left ${room}`,
+    });
+  }
+
+  // 5. Room messaging (all members of a specific room)
+  @SubscribeMessage('send_room_message')
+  handleRoomMessage(@MessageBody() data: { room: string; message: string }) {
+    console.log('Room message:', data);
+
+    this.server.to(data.room).emit('room_message_received', {
+      room: data.room,
+      message: data.message,
+    });
+  }
+}
