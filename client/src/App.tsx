@@ -78,6 +78,10 @@ const App = () => {
   const messagesRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const copyResetRef = useRef<number | undefined>(undefined);
+  const localStreamRef = useRef<MediaStream | null>(null);
+
+  const peerConnectionRef = useRef<RTCPeerConnection | null>(null);
+  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const messages = useMemo(
     () => conversations[active] ?? [],
@@ -196,7 +200,7 @@ const App = () => {
 
     const handleCallAccepted = (data: { receiverSocketId: string }) => {
       console.log("Call accepted by:", data.receiverSocketId);
-      setCallStatus("connected");
+      setCallStatus("outgoing");
     };
 
     const handleCallRejected = (data: { receiverSocketId: string }) => {
@@ -442,8 +446,137 @@ const App = () => {
           detail: "Send the first message to everyone in this room.",
         };
 
+  const addLocalTracks = (peerConnection: RTCPeerConnection) => {
+    const stream = localStreamRef.current;
+
+    if (!stream) {
+      throw new Error("Local microphone stream is not available");
+    }
+
+    stream.getTracks().forEach((track) => {
+      peerConnection.addTrack(track, stream);
+    });
+  };
+
+  const createPeerConnection = () => {
+    const peerConnection = new RTCPeerConnection({
+      iceServers: [
+        {
+          urls: "stun:stun.l.google.com:19302",
+        },
+      ],
+    });
+
+    peerConnectionRef.current = peerConnection;
+
+    // Receive remote audio
+    peerConnection.ontrack = (event) => {
+      if (remoteAudioRef.current) {
+        remoteAudioRef.current.srcObject = event.streams[0];
+
+        remoteAudioRef.current.play().catch((error) => {
+          console.error("Remote audio playback failed:", error);
+        });
+      }
+    };
+
+    // Monitor WebRTC connection state
+    peerConnection.onconnectionstatechange = () => {
+      console.log("WebRTC state:", peerConnection.connectionState);
+
+      if (peerConnection.connectionState === "connected") {
+        setCallStatus("connected");
+      }
+
+      if (
+        peerConnection.connectionState === "failed" ||
+        peerConnection.connectionState === "closed"
+      ) {
+        setCallStatus("idle");
+      }
+    };
+
+    // Send ICE candidates to the other user
+    peerConnection.onicecandidate = (event) => {
+      if (event.candidate) {
+        socket.emit("ice_candidate", {
+          targetSocketId: targetSocketId.trim(),
+          candidate: event.candidate.toJSON(),
+        });
+      }
+    };
+
+    return peerConnection;
+  };
+
+  const handleCall = async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+      });
+
+      localStreamRef.current = stream;
+
+      const peerConnection = createPeerConnection();
+
+      addLocalTracks(peerConnection);
+
+      // SDP offer will be created and sent in the next step.
+
+      socket.emit("call_user", {
+        targetSocketId: targetSocketId.trim(),
+      });
+
+      setCallStatus("outgoing");
+    } catch (error) {
+      console.error("Error starting call:", error);
+
+      localStreamRef.current?.getTracks().forEach((track) => {
+        track.stop();
+      });
+
+      localStreamRef.current = null;
+      peerConnectionRef.current?.close();
+      peerConnectionRef.current = null;
+    }
+  };
+
+  const handleAcceptCall = async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+      });
+
+      localStreamRef.current = stream;
+
+      const peerConnection = createPeerConnection();
+
+      addLocalTracks(peerConnection);
+
+      // SDP offer processing and answer creation will be added next.
+
+      socket.emit("accept_call", {
+        callerSocketId: targetSocketId.trim(),
+      });
+
+      // The call is accepted, but WebRTC is not connected yet.
+      setCallStatus("incoming");
+    } catch (error) {
+      console.error("Error accepting call:", error);
+
+      localStreamRef.current?.getTracks().forEach((track) => {
+        track.stop();
+      });
+
+      localStreamRef.current = null;
+      peerConnectionRef.current?.close();
+      peerConnectionRef.current = null;
+    }
+  };
+
   return (
     <div className="app">
+      <audio ref={remoteAudioRef} autoPlay />
       <aside className="sidebar">
         <div className="brand">
           <span className="brand__mark">
@@ -665,11 +798,7 @@ const App = () => {
                       return;
                     }
 
-                    socket.emit("call_user", {
-                      targetSocketId: targetSocketId.trim(),
-                    });
-
-                    setCallStatus("outgoing");
+                    handleCall();
                   }}
                 >
                   Audio Call
@@ -687,15 +816,7 @@ const App = () => {
 
               {callStatus === "incoming" && (
                 <div className="call-actions">
-                  <button
-                    className="call-button"
-                    onClick={() => {
-                      socket.emit("accept_call", {
-                        callerSocketId: targetSocketId,
-                      });
-                      setCallStatus("connected");
-                    }}
-                  >
+                  <button className="call-button" onClick={handleAcceptCall}>
                     Accept
                   </button>
 
