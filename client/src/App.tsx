@@ -1,18 +1,41 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { FormEvent, KeyboardEvent } from "react";
+import type { CSSProperties, KeyboardEvent } from "react";
 import {
-  BubbleIcon,
-  CheckIcon,
-  CopyIcon,
-  GlobeIcon,
-  HashIcon,
-  LeaveIcon,
-  LockIcon,
-  PlusIcon,
-  SendIcon,
-} from "./icons";
+  Avatar,
+  Badge,
+  Button,
+  ConfigProvider,
+  Empty,
+  Flex,
+  Input,
+  Menu,
+  Space,
+  Tag,
+  Tooltip,
+  Typography,
+  message as antdMessage,
+  theme,
+} from "antd";
+import type { MenuProps } from "antd";
+import {
+  AudioMutedOutlined,
+  AudioOutlined,
+  CheckOutlined,
+  CopyOutlined,
+  GlobalOutlined,
+  LockOutlined,
+  LogoutOutlined,
+  MessageOutlined,
+  NumberOutlined,
+  PhoneOutlined,
+  PlusOutlined,
+  SendOutlined,
+  UserOutlined,
+  VideoCameraOutlined,
+} from "@ant-design/icons";
 import { socket } from "./socket";
-import "./App.css";
+
+const { Text, Title } = Typography;
 
 type ConnectionStatus = "connecting" | "connected" | "disconnected";
 type TargetStatus = "idle" | "checking" | "online" | "offline";
@@ -24,7 +47,6 @@ interface Message {
   body: string;
   author: "you" | "guest";
   time: number;
-  echo?: boolean;
 }
 
 type IncomingMessage = Omit<Message, "id" | "time">;
@@ -37,6 +59,7 @@ interface PendingIceCandidate {
 const GLOBAL_KEY = "global";
 const PRIVATE_KEY = "private";
 const ROOM_PREFIX = "room:";
+const SIDEBAR_WIDTH = 300;
 
 const roomKey = (room: string) => `${ROOM_PREFIX}${room}`;
 
@@ -56,7 +79,21 @@ const readStorage = (key: string, fallback: string) => {
   }
 };
 
-const App = () => {
+const formatDuration = (seconds: number) => {
+  const minutes = Math.floor(seconds / 60);
+  const remainingSeconds = seconds % 60;
+
+  return `${String(minutes).padStart(2, "0")}:${String(
+    remainingSeconds,
+  ).padStart(2, "0")}`;
+};
+
+const PRIMARY = "#0f766e";
+
+const Pulse = () => {
+  const { token } = theme.useToken();
+  const [messageApi, contextHolder] = antdMessage.useMessage();
+
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
 
   const [userCode, setUserCode] = useState("");
@@ -91,13 +128,11 @@ const App = () => {
   const [callStartedAt, setCallStartedAt] = useState<number | null>(null);
   const [callDuration, setCallDuration] = useState(0);
   const [callType, setCallType] = useState<CallType>("audio");
+  const [answering, setAnswering] = useState(false);
 
   const [isVideoEnabled, setIsVideoEnabled] = useState(true);
   const [isAudioEnabled, setIsAudioEnabled] = useState(true);
 
-  const [isTyping, setIsTyping] = useState(false);
-
-  const typingTimeoutRef = useRef<number | undefined>(undefined);
   const copyResetRef = useRef<number | undefined>(undefined);
 
   const activeRef = useRef(active);
@@ -111,6 +146,7 @@ const App = () => {
 
   // WebRTC refs
   const localStreamRef = useRef<MediaStream | null>(null);
+  const remoteStreamRef = useRef<MediaStream | null>(null);
   const peerConnectionRef = useRef<RTCPeerConnection | null>(null);
 
   const remoteAudioRef = useRef<HTMLAudioElement>(null);
@@ -132,6 +168,7 @@ const App = () => {
   const isPrivate = active === PRIVATE_KEY;
 
   const avatarLetter = displayName.trim().charAt(0).toUpperCase() || "Y";
+  const validTarget = /^\d{4}$/.test(targetUserCode.trim());
 
   const targetStatus: TargetStatus =
     !targetUserCode.trim() || status !== "connected"
@@ -208,6 +245,7 @@ const App = () => {
 
       localStreamRef.current?.getTracks().forEach((track) => track.stop());
       localStreamRef.current = null;
+      remoteStreamRef.current = null;
 
       if (peerConnectionRef.current) {
         peerConnectionRef.current.ontrack = null;
@@ -239,6 +277,7 @@ const App = () => {
       setCallDuration(0);
       setCallState("idle");
       setCallType("audio");
+      setAnswering(false);
       setIsVideoEnabled(true);
       setIsAudioEnabled(true);
     },
@@ -248,21 +287,17 @@ const App = () => {
   // Create a WebRTC peer connection.
   const createPeerConnection = () => {
     const peerConnection = new RTCPeerConnection({
-      iceServers: [
-        {
-          urls: "stun:stun.l.google.com:19302",
-        },
-      ],
+      iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
     });
 
     peerConnectionRef.current = peerConnection;
 
     peerConnection.ontrack = (event) => {
-      console.log("Remote track received:", event.track.kind);
-
       const remoteStream = event.streams[0];
 
       if (!remoteStream) return;
+
+      remoteStreamRef.current = remoteStream;
 
       if (remoteAudioRef.current) {
         remoteAudioRef.current.srcObject = remoteStream;
@@ -282,8 +317,6 @@ const App = () => {
     };
 
     peerConnection.onconnectionstatechange = () => {
-      console.log("WebRTC connection:", peerConnection.connectionState);
-
       if (peerConnection.connectionState === "connected") {
         if (callStatusRef.current !== "connected") {
           setCallStartedAt(Date.now());
@@ -313,22 +346,31 @@ const App = () => {
     return peerConnection;
   };
 
+  const getMedia = (type: CallType) =>
+    navigator.mediaDevices.getUserMedia({
+      audio: true,
+      video:
+        type === "video"
+          ? { width: { ideal: 1280 }, height: { ideal: 720 } }
+          : false,
+    });
+
   // Start an outgoing audio or video call.
   const startCall = async (type: CallType) => {
     const target = targetUserCode.trim();
 
     if (!/^\d{4}$/.test(target)) {
-      alert("Enter a valid 4-digit user code");
+      messageApi.warning("Enter a valid 4-digit user code");
       return;
     }
 
     if (target === userCode) {
-      alert("You cannot call yourself");
+      messageApi.warning("You cannot call yourself");
       return;
     }
 
     if (!socket.connected) {
-      alert("Socket is disconnected");
+      messageApi.error("Socket is disconnected");
       return;
     }
 
@@ -341,16 +383,7 @@ const App = () => {
     pendingIceCandidatesRef.current = [];
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video:
-          type === "video"
-            ? {
-                width: { ideal: 1280 },
-                height: { ideal: 720 },
-              }
-            : false,
-      });
+      const stream = await getMedia(type);
 
       localStreamRef.current = stream;
 
@@ -373,24 +406,18 @@ const App = () => {
         offer: peerConnection.localDescription,
         callType: type,
       });
-
-      console.log(`${type} call offer sent to:`, target);
     } catch (error) {
       console.error("Error starting call:", error);
 
       cleanupCall(false);
 
-      alert(
+      messageApi.error(
         type === "video"
           ? "Unable to start video call. Check camera and microphone permissions."
           : "Unable to start audio call. Check microphone permission.",
       );
     }
   };
-
-  const handleCall = () => startCall("audio");
-
-  const handleVideoCall = () => startCall("video");
 
   // Accept an incoming call.
   const handleAcceptCall = async () => {
@@ -402,17 +429,10 @@ const App = () => {
         throw new Error("Incoming call information is missing");
       }
 
-      const isVideoCall = callType === "video";
+      setAnswering(true);
 
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video: isVideoCall
-          ? {
-              width: { ideal: 1280 },
-              height: { ideal: 720 },
-            }
-          : false,
-      });
+      const isVideoCall = callType === "video";
+      const stream = await getMedia(callType);
 
       localStreamRef.current = stream;
 
@@ -423,7 +443,6 @@ const App = () => {
       const peerConnection = createPeerConnection();
 
       await peerConnection.setRemoteDescription(offer);
-
       await addPendingIceCandidates(peerConnection);
 
       stream.getTracks().forEach((track) => {
@@ -438,14 +457,12 @@ const App = () => {
         targetUserCode: target,
         answer: peerConnection.localDescription,
       });
-
-      console.log("WebRTC answer sent to:", target);
     } catch (error) {
       console.error("Error accepting call:", error);
 
       cleanupCall(true);
 
-      alert(
+      messageApi.error(
         "Unable to accept the call. Check camera and microphone permissions.",
       );
     }
@@ -483,11 +500,21 @@ const App = () => {
     }
   }, [displayName]);
 
+  // Make sure the video elements always show the current streams.
+  useEffect(() => {
+    if (localVideoRef.current && localStreamRef.current) {
+      localVideoRef.current.srcObject = localStreamRef.current;
+    }
+
+    if (remoteVideoRef.current && remoteStreamRef.current) {
+      remoteVideoRef.current.srcObject = remoteStreamRef.current;
+    }
+  }, [callStatus, callType, answering]);
+
   // Socket.IO event listeners.
   useEffect(() => {
     const onConnect = () => {
       setStatus("connected");
-      console.log("Socket connected:", socket.id);
     };
 
     const onDisconnect = () => {
@@ -506,8 +533,6 @@ const App = () => {
     };
 
     const onUserCodeAssigned = (data: { userCode: string }) => {
-      console.log("Assigned user code:", data.userCode);
-
       setUserCode(data.userCode);
 
       try {
@@ -576,8 +601,6 @@ const App = () => {
       offer: RTCSessionDescriptionInit;
       callType?: CallType;
     }) => {
-      console.log("Incoming call from:", data.callerUserCode);
-
       if (callStatusRef.current !== "idle") {
         console.warn("Already handling another call");
         return;
@@ -603,10 +626,7 @@ const App = () => {
 
       try {
         await peerConnection.setRemoteDescription(data.answer);
-
         await addPendingIceCandidates(peerConnection);
-
-        console.log("WebRTC answer applied");
       } catch (error) {
         console.error("Failed to apply answer:", error);
         cleanupCall(false);
@@ -739,9 +759,9 @@ const App = () => {
     return () => window.clearInterval(interval);
   }, [callStatus, callStartedAt]);
 
-  // Incoming call ringtone.
+  // Incoming call ringtone (stops as soon as the call is answered).
   useEffect(() => {
-    if (callStatus !== "incoming") return;
+    if (callStatus !== "incoming" || answering) return;
 
     const audio = new Audio("/ringtone.mp3");
 
@@ -762,14 +782,8 @@ const App = () => {
         oscillator.frequency.value = frequency;
 
         gain.gain.setValueAtTime(0, time + startOffset);
-        gain.gain.linearRampToValueAtTime(
-          0.15,
-          time + startOffset + 0.05,
-        );
-        gain.gain.linearRampToValueAtTime(
-          0,
-          time + startOffset + 0.4,
-        );
+        gain.gain.linearRampToValueAtTime(0.15, time + startOffset + 0.05);
+        gain.gain.linearRampToValueAtTime(0, time + startOffset + 0.4);
 
         oscillator.connect(gain);
         gain.connect(audioContext!.destination);
@@ -803,7 +817,6 @@ const App = () => {
     audio.volume = 0.6;
 
     audio.play().catch(() => {
-      console.log("Custom ringtone unavailable, using synthetic ringtone");
       startSyntheticRingtone();
     });
 
@@ -816,7 +829,7 @@ const App = () => {
         audioContext?.close();
       }
     };
-  }, [callStatus]);
+  }, [callStatus, answering]);
 
   useEffect(() => {
     const element = messagesRef.current;
@@ -827,22 +840,12 @@ const App = () => {
   }, [active, messages]);
 
   useEffect(() => {
-    const element = composerRef.current;
-
-    if (!element) return;
-
-    element.style.height = "auto";
-    element.style.height = `${Math.min(element.scrollHeight, 140)}px`;
-  }, [active, draft]);
-
-  useEffect(() => {
     composerRef.current?.focus();
   }, [active]);
 
   useEffect(
     () => () => {
       window.clearTimeout(copyResetRef.current);
-      window.clearTimeout(typingTimeoutRef.current);
       cleanupCall(false);
     },
     [cleanupCall],
@@ -857,17 +860,13 @@ const App = () => {
     }));
   };
 
-  const connectToUser = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-
-    if (!/^\d{4}$/.test(targetUserCode.trim())) return;
+  const connectToUser = () => {
+    if (!validTarget) return;
 
     selectConversation(PRIVATE_KEY);
   };
 
-  const joinRoom = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-
+  const joinRoom = () => {
     const room = roomDraft.trim().replace(/^#/, "").trim();
 
     if (!room) return;
@@ -931,27 +930,21 @@ const App = () => {
     }
   };
 
-  const onDraftChange = (value: string) => {
-    setDraft(value);
+  const copyUserCode = async () => {
+    try {
+      await navigator.clipboard.writeText(userCode);
 
-    if (value.length > 0 && !isTyping) {
-      setIsTyping(true);
+      setCopiedId(true);
+
+      window.clearTimeout(copyResetRef.current);
+
+      copyResetRef.current = window.setTimeout(
+        () => setCopiedId(false),
+        1600,
+      );
+    } catch {
+      setCopiedId(false);
     }
-
-    window.clearTimeout(typingTimeoutRef.current);
-
-    typingTimeoutRef.current = window.setTimeout(() => {
-      setIsTyping(false);
-    }, 1000);
-  };
-
-  const formatDuration = (seconds: number) => {
-    const minutes = Math.floor(seconds / 60);
-    const remainingSeconds = seconds % 60;
-
-    return `${String(minutes).padStart(2, "0")}:${String(
-      remainingSeconds,
-    ).padStart(2, "0")}`;
   };
 
   const title = isGlobal
@@ -964,304 +957,601 @@ const App = () => {
     ? "A shared space for everyone online"
     : isPrivate
       ? targetUserCode.trim()
-        ? `Direct message · User ${targetUserCode}`
-        : "Enter a 4-digit user code"
-      : `Room · ${activeRoom}`;
+        ? `Direct message with user ${targetUserCode}`
+        : "Enter a 4-digit user code to start"
+      : `Room ${activeRoom}`;
 
-  const targetStatusText =
-    targetStatus === "checking"
-      ? "Checking recipient…"
-      : targetStatus === "online"
-        ? "Recipient online"
-        : targetStatus === "offline"
-          ? "Recipient offline"
-          : "";
+  const targetStatusMeta: Record<
+    TargetStatus,
+    { text: string; color: string }
+  > = {
+    idle: { text: "", color: "default" },
+    checking: { text: "Checking…", color: "processing" },
+    online: { text: "Online", color: "success" },
+    offline: { text: "Offline", color: "error" },
+  };
 
   const composerPlaceholder = isGlobal
     ? "Message everyone…"
     : isPrivate
       ? targetStatus === "offline"
-        ? "Recipient is offline…"
+        ? "Recipient is offline"
         : targetStatus === "checking"
           ? "Checking recipient…"
           : targetUserCode.trim()
             ? "Send a private message…"
-            : "Enter recipient code first…"
+            : "Enter a recipient code first"
       : `Message #${activeRoom}…`;
 
-  const emptyState = isGlobal
-    ? {
-        heading: "Start the conversation",
-        detail: "Messages here are delivered to every connected client.",
-      }
+  const emptyDescription = isGlobal
+    ? "No messages yet. Say hello to everyone online."
     : isPrivate
-      ? {
-          heading: "Start a private conversation",
-          detail: "Enter another user's 4-digit code to connect.",
-        }
-      : {
-          heading: `#${activeRoom} is quiet`,
-          detail: "Send the first message to everyone in this room.",
-        };
+      ? "Enter another user's 4-digit code to start a conversation."
+      : `#${activeRoom} is quiet. Send the first message.`;
+
+  const navLabel = (text: string, count?: number) => (
+    <Flex justify="space-between" align="center">
+      <span>{text}</span>
+      <Badge count={count ?? 0} size="small" />
+    </Flex>
+  );
+
+  const menuItems: MenuProps["items"] = [
+    {
+      type: "group",
+      label: "Conversations",
+      children: [
+        {
+          key: GLOBAL_KEY,
+          icon: <GlobalOutlined />,
+          label: navLabel("Global chat", unread[GLOBAL_KEY]),
+        },
+        {
+          key: PRIVATE_KEY,
+          icon: <LockOutlined />,
+          label: navLabel("Private chat", unread[PRIVATE_KEY]),
+        },
+      ],
+    },
+    {
+      type: "group",
+      label: "Rooms",
+      children: rooms.map((room) => ({
+        key: roomKey(room),
+        icon: <NumberOutlined />,
+        label: navLabel(room, unread[roomKey(room)]),
+      })),
+    },
+  ];
+
+  const connectionBadge: Record<
+    ConnectionStatus,
+    { status: "success" | "processing" | "error"; text: string }
+  > = {
+    connected: { status: "success", text: "Connected" },
+    connecting: { status: "processing", text: "Connecting…" },
+    disconnected: { status: "error", text: "Disconnected" },
+  };
+
+  // ---------------------------------------------------------------------
+  // Call screen
+  // ---------------------------------------------------------------------
+
+  const inCall = callStatus !== "idle";
+  const isVideoCall = callType === "video";
+  const remoteLabel = `User ${remoteUserCodeRef.current || targetUserCode}`;
+  const showRemoteVideo = isVideoCall && callStatus === "connected";
+  const showSelfView =
+    isVideoCall && (callStatus !== "incoming" || answering);
+  const isRinging = callStatus === "incoming" && !answering;
+
+  const callEyebrow =
+    callStatus === "incoming"
+      ? answering
+        ? "Connecting…"
+        : `Incoming ${callType} call`
+      : callStatus === "outgoing"
+        ? `Calling · ${callType}`
+        : formatDuration(callDuration);
+
+  const roundButton: CSSProperties = {
+    width: 64,
+    height: 64,
+    fontSize: 26,
+  };
+
+  const callScreen = inCall && (
+    <div
+      style={{
+        position: "fixed",
+        inset: 0,
+        zIndex: 1000,
+        background:
+          "radial-gradient(circle at 50% 30%, #123c3a 0%, #0a1514 70%)",
+        color: "#fff",
+        overflow: "hidden",
+      }}
+    >
+      {/* Remote video fills the whole screen */}
+      <video
+        ref={remoteVideoRef}
+        autoPlay
+        playsInline
+        muted
+        style={{
+          position: "absolute",
+          inset: 0,
+          width: "100%",
+          height: "100%",
+          objectFit: "cover",
+          background: "#000",
+          visibility: showRemoteVideo ? "visible" : "hidden",
+        }}
+      />
+
+      {/* Caller details */}
+      {!showRemoteVideo && (
+        <Flex
+          vertical
+          align="center"
+          justify="center"
+          gap={16}
+          style={{ position: "absolute", inset: 0, paddingBottom: 120 }}
+        >
+          <Avatar
+            size={isRinging ? 220 : 160}
+            icon={<UserOutlined />}
+            style={{
+              background: PRIMARY,
+              fontSize: isRinging ? 110 : 80,
+              boxShadow: isRinging
+                ? "0 0 0 14px rgba(15,118,110,0.28), 0 0 0 34px rgba(15,118,110,0.12)"
+                : "none",
+            }}
+          />
+
+          <Title
+            level={1}
+            style={{ color: "#fff", margin: "20px 0 0", fontSize: 44 }}
+          >
+            {remoteLabel}
+          </Title>
+
+          <Text style={{ color: "rgba(255,255,255,0.75)", fontSize: 20 }}>
+            {callEyebrow}
+          </Text>
+        </Flex>
+      )}
+
+      {/* Floating name + timer when remote video is on */}
+      {showRemoteVideo && (
+        <div
+          style={{
+            position: "absolute",
+            top: 24,
+            left: 24,
+            padding: "8px 16px",
+            borderRadius: 999,
+            background: "rgba(0,0,0,0.45)",
+          }}
+        >
+          <Text style={{ color: "#fff", fontSize: 16 }}>
+            {remoteLabel} · {formatDuration(callDuration)}
+          </Text>
+        </div>
+      )}
+
+      {/* Small self view, mirrored so it behaves like a real mirror */}
+      {isVideoCall && (
+        <div
+          style={{
+            position: "absolute",
+            top: 24,
+            right: 24,
+            width: 150,
+            aspectRatio: "3 / 4",
+            borderRadius: 16,
+            overflow: "hidden",
+            background: "#1f2a29",
+            border: "2px solid rgba(255,255,255,0.35)",
+            boxShadow: "0 8px 24px rgba(0,0,0,0.45)",
+            display: showSelfView ? "block" : "none",
+          }}
+        >
+          <video
+            ref={localVideoRef}
+            autoPlay
+            muted
+            playsInline
+            style={{
+              width: "100%",
+              height: "100%",
+              objectFit: "cover",
+              transform: "scaleX(-1)",
+              visibility: isVideoEnabled ? "visible" : "hidden",
+            }}
+          />
+
+          {!isVideoEnabled && (
+            <Flex
+              align="center"
+              justify="center"
+              style={{ position: "absolute", inset: 0 }}
+            >
+              <Text style={{ color: "rgba(255,255,255,0.7)" }}>
+                Camera off
+              </Text>
+            </Flex>
+          )}
+        </div>
+      )}
+
+      {/* Controls */}
+      <Flex
+        justify="center"
+        align="center"
+        gap={isRinging ? 96 : 24}
+        style={{
+          position: "absolute",
+          left: 0,
+          right: 0,
+          bottom: 48,
+        }}
+      >
+        {isRinging && (
+          <>
+            <Space direction="vertical" align="center" size={8}>
+              <Button
+                shape="circle"
+                danger
+                type="primary"
+                aria-label="Reject call"
+                onClick={() => cleanupCall(true)}
+                style={{ width: 84, height: 84, fontSize: 34 }}
+                icon={
+                  <PhoneOutlined style={{ transform: "rotate(135deg)" }} />
+                }
+              />
+              <Text style={{ color: "#fff" }}>Decline</Text>
+            </Space>
+
+            <Space direction="vertical" align="center" size={8}>
+              <Button
+                shape="circle"
+                type="primary"
+                aria-label="Accept call"
+                onClick={handleAcceptCall}
+                style={{
+                  width: 84,
+                  height: 84,
+                  fontSize: 34,
+                  background: "#22c55e",
+                }}
+                icon={isVideoCall ? <VideoCameraOutlined /> : <PhoneOutlined />}
+              />
+              <Text style={{ color: "#fff" }}>Accept</Text>
+            </Space>
+          </>
+        )}
+
+        {!isRinging && (
+          <>
+            {callStatus === "connected" && (
+              <Tooltip title={isAudioEnabled ? "Mute mic" : "Unmute mic"}>
+                <Button
+                  shape="circle"
+                  aria-label="Toggle microphone"
+                  onClick={toggleAudio}
+                  style={roundButton}
+                  icon={
+                    isAudioEnabled ? <AudioOutlined /> : <AudioMutedOutlined />
+                  }
+                  danger={!isAudioEnabled}
+                />
+              </Tooltip>
+            )}
+
+            {callStatus === "connected" && isVideoCall && (
+              <Tooltip
+                title={isVideoEnabled ? "Turn camera off" : "Turn camera on"}
+              >
+                <Button
+                  shape="circle"
+                  aria-label="Toggle camera"
+                  onClick={toggleVideo}
+                  style={roundButton}
+                  icon={<VideoCameraOutlined />}
+                  danger={!isVideoEnabled}
+                />
+              </Tooltip>
+            )}
+
+            <Tooltip title={callStatus === "connected" ? "End call" : "Cancel"}>
+              <Button
+                shape="circle"
+                type="primary"
+                danger
+                aria-label="End call"
+                onClick={() => cleanupCall(true)}
+                style={roundButton}
+                icon={
+                  <PhoneOutlined style={{ transform: "rotate(135deg)" }} />
+                }
+              />
+            </Tooltip>
+          </>
+        )}
+      </Flex>
+    </div>
+  );
+
+  // ---------------------------------------------------------------------
+  // Layout
+  // ---------------------------------------------------------------------
 
   return (
-    <div className="app">
+    <div
+      style={{
+        position: "fixed",
+        inset: 0,
+        display: "flex",
+        background: token.colorBgLayout,
+      }}
+    >
+      {contextHolder}
       <audio ref={remoteAudioRef} autoPlay playsInline />
 
-      <aside className="sidebar">
-        <div className="brand">
-          <span className="brand__mark">
-            <BubbleIcon size={22} />
-          </span>
+      {callScreen}
 
-          <span>
-            <strong className="brand__name">Pulse</strong>
-            <small className="brand__caption">Socket.IO chat</small>
-          </span>
-        </div>
+      {/* Sidebar */}
+      <aside
+        style={{
+          width: SIDEBAR_WIDTH,
+          flexShrink: 0,
+          display: "flex",
+          flexDirection: "column",
+          background: token.colorBgContainer,
+          borderRight: `1px solid ${token.colorBorderSecondary}`,
+        }}
+      >
+        <Flex align="center" gap={12} style={{ padding: "20px 20px 12px" }}>
+          <Avatar
+            shape="square"
+            size={40}
+            icon={<MessageOutlined />}
+            style={{ background: PRIMARY }}
+          />
 
-        <div className="connection-row">
-          <button
-            type="button"
-            className={`connection connection--${status}`}
-            onClick={() => {
-              if (status !== "connected") socket.connect();
-            }}
-            title={
-              status === "connected"
-                ? "Connected to server"
-                : "Reconnect"
-            }
+          <div>
+            <Title level={4} style={{ margin: 0, lineHeight: 1.2 }}>
+              Pulse
+            </Title>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              Socket.IO chat
+            </Text>
+          </div>
+        </Flex>
+
+        <div style={{ padding: "0 20px" }}>
+          <Tooltip
+            title={status === "connected" ? "Connected to server" : "Reconnect"}
           >
-            <span className="connection__dot" />
-
-            <span>
-              {status === "connected"
-                ? "Connected"
-                : status === "connecting"
-                  ? "Connecting…"
-                  : "Disconnected"}
-            </span>
-          </button>
+            <Tag
+              style={{ cursor: status === "connected" ? "default" : "pointer" }}
+              onClick={() => {
+                if (status !== "connected") socket.connect();
+              }}
+            >
+              <Badge
+                status={connectionBadge[status].status}
+                text={connectionBadge[status].text}
+              />
+            </Tag>
+          </Tooltip>
         </div>
 
-        <div className="user-code-panel">
-          <label htmlFor="my-user-code">
+        <div style={{ padding: "16px 20px 0" }}>
+          <Text type="secondary" style={{ fontSize: 12 }}>
             Your code (auto-assigned)
-          </label>
+          </Text>
 
-          <div className="user-code-display">
-            <input
-              id="my-user-code"
-              value={userCode || "----"}
-              maxLength={4}
+          <Space.Compact style={{ width: "100%", marginTop: 4 }}>
+            <Input
               readOnly
+              value={userCode || "----"}
               disabled={status !== "connected"}
+              style={{
+                fontWeight: 600,
+                letterSpacing: 6,
+                textAlign: "center",
+                fontSize: 18,
+              }}
             />
 
-            {status === "connected" && userCode.length === 4 && (
-              <button
-                type="button"
-                className="copy-code-btn"
-                onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText(userCode);
+            <Tooltip title={copiedId ? "Copied" : "Copy your code"}>
+              <Button
+                aria-label="Copy your code"
+                disabled={status !== "connected" || userCode.length !== 4}
+                onClick={copyUserCode}
+                icon={copiedId ? <CheckOutlined /> : <CopyOutlined />}
+              />
+            </Tooltip>
+          </Space.Compact>
 
-                    setCopiedId(true);
-
-                    window.clearTimeout(copyResetRef.current);
-
-                    copyResetRef.current = window.setTimeout(
-                      () => setCopiedId(false),
-                      1600,
-                    );
-                  } catch {
-                    setCopiedId(false);
-                  }
-                }}
-                title="Copy your code"
-              >
-                {copiedId ? (
-                  <CheckIcon size={16} />
-                ) : (
-                  <CopyIcon size={16} />
-                )}
-              </button>
-            )}
-          </div>
-
-          <small>Share this code so others can reach you</small>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            Share this code so others can reach you
+          </Text>
         </div>
 
         {!isPrivate && (
-          <div className="connect-section">
-            <label>Connect to someone</label>
+          <div style={{ padding: "16px 20px 0" }}>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              Connect to someone
+            </Text>
 
-            <form className="target-form" onSubmit={connectToUser}>
-              <input
+            <Space.Compact style={{ width: "100%", marginTop: 4 }}>
+              <Input
                 value={targetUserCode}
                 onChange={(event) =>
                   setTargetUserCode(
                     event.target.value.replace(/\D/g, "").slice(0, 4),
                   )
                 }
+                onPressEnter={connectToUser}
                 placeholder="Enter their code"
                 aria-label="Recipient user code"
                 maxLength={4}
                 inputMode="numeric"
               />
 
-              <button
-                type="submit"
-                disabled={!/^\d{4}$/.test(targetUserCode)}
-              >
-                <SendIcon size={16} />
-              </button>
-            </form>
+              <Button
+                type="primary"
+                aria-label="Open private chat"
+                disabled={!validTarget}
+                onClick={connectToUser}
+                icon={<SendOutlined />}
+              />
+            </Space.Compact>
+
+            {targetUserCode.trim() && targetStatus !== "idle" && (
+              <div style={{ marginTop: 8 }}>
+                <Badge
+                  status={
+                    targetStatusMeta[targetStatus].color as
+                      | "success"
+                      | "processing"
+                      | "error"
+                  }
+                  text={targetStatusMeta[targetStatus].text}
+                />
+              </div>
+            )}
           </div>
         )}
 
-        {!isPrivate && targetUserCode.trim() && (
-          <p className={`target-status target-status--${targetStatus}`}>
-            <span className="target-status__dot" />
-            {targetStatusText}
-          </p>
-        )}
+        <div style={{ flex: 1, overflowY: "auto", marginTop: 12 }}>
+          <Menu
+            mode="inline"
+            selectedKeys={[active]}
+            items={menuItems}
+            onClick={({ key }) => selectConversation(key)}
+            style={{ borderInlineEnd: "none" }}
+          />
 
-        <nav className="nav">
-          <p className="nav__label">Conversations</p>
-
-          <button
-            type="button"
-            className={`nav-item ${isGlobal ? "is-active" : ""}`}
-            onClick={() => selectConversation(GLOBAL_KEY)}
-          >
-            <span className="nav-item__icon">
-              <GlobeIcon size={18} />
-            </span>
-
-            <span className="nav-item__text">
-              <strong>Global chat</strong>
-              <small>Everyone online</small>
-            </span>
-
-            {!!unread[GLOBAL_KEY] && (
-              <span className="badge">{unread[GLOBAL_KEY]}</span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            className={`nav-item ${isPrivate ? "is-active" : ""}`}
-            onClick={() => selectConversation(PRIVATE_KEY)}
-          >
-            <span className="nav-item__icon">
-              <LockIcon size={18} />
-            </span>
-
-            <span className="nav-item__text">
-              <strong>Private chat</strong>
-              <small>Direct messages</small>
-            </span>
-
-            {!!unread[PRIVATE_KEY] && (
-              <span className="badge">{unread[PRIVATE_KEY]}</span>
-            )}
-          </button>
-
-          <p className="nav__label">Rooms</p>
-
-          {rooms.length === 0 ? (
-            <p className="rooms-empty">
-              No rooms yet — create one below.
-            </p>
-          ) : (
-            rooms.map((room) => (
-              <button
-                key={room}
-                type="button"
-                className={`nav-item ${
-                  active === roomKey(room) ? "is-active" : ""
-                }`}
-                onClick={() => selectConversation(roomKey(room))}
-              >
-                <span className="nav-item__icon">
-                  <HashIcon size={18} />
-                </span>
-
-                <span className="nav-item__text">
-                  <strong>{room}</strong>
-                  <small>Room chat</small>
-                </span>
-
-                {!!unread[roomKey(room)] && (
-                  <span className="badge">
-                    {unread[roomKey(room)]}
-                  </span>
-                )}
-              </button>
-            ))
+          {rooms.length === 0 && (
+            <Text
+              type="secondary"
+              style={{ display: "block", padding: "0 24px", fontSize: 13 }}
+            >
+              No rooms yet. Create one below.
+            </Text>
           )}
+        </div>
 
-          <form className="join-form" onSubmit={joinRoom}>
-            <input
+        <div
+          style={{
+            padding: "12px 20px",
+            borderTop: `1px solid ${token.colorBorderSecondary}`,
+          }}
+        >
+          <Space.Compact style={{ width: "100%" }}>
+            <Input
               value={roomDraft}
               onChange={(event) => setRoomDraft(event.target.value)}
+              onPressEnter={joinRoom}
               placeholder="Room name"
               aria-label="Room name"
               maxLength={40}
+              prefix={<NumberOutlined />}
             />
 
-            <button
-              type="submit"
-              aria-label="Join room"
-              title="Join room"
-            >
-              <PlusIcon size={18} />
-            </button>
-          </form>
-        </nav>
-
-        <div className="sidebar__footer">
-          <label className="profile">
-            <span className="avatar avatar--you">{avatarLetter}</span>
-
-            <span className="profile__copy">
-              <span>Displayed as</span>
-
-              <input
-                value={displayName}
-                onChange={(event) => setDisplayName(event.target.value)}
-                maxLength={24}
-                aria-label="Your display name"
+            <Tooltip title="Join or create room">
+              <Button
+                aria-label="Join room"
+                onClick={joinRoom}
+                icon={<PlusOutlined />}
               />
-            </span>
-          </label>
+            </Tooltip>
+          </Space.Compact>
         </div>
+
+        <Flex
+          align="center"
+          gap={12}
+          style={{
+            padding: "12px 20px",
+            borderTop: `1px solid ${token.colorBorderSecondary}`,
+          }}
+        >
+          <Avatar style={{ background: PRIMARY, flexShrink: 0 }}>
+            {avatarLetter}
+          </Avatar>
+
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              Displayed as
+            </Text>
+
+            <Input
+              variant="borderless"
+              value={displayName}
+              onChange={(event) => setDisplayName(event.target.value)}
+              maxLength={24}
+              aria-label="Your display name"
+              style={{ padding: 0, fontWeight: 600 }}
+            />
+          </div>
+        </Flex>
       </aside>
 
-      <main className="chat">
-        <header className="chat__header">
-          <div className="chat__heading">
-            <span className="chat__icon">
-              {isGlobal ? (
-                <GlobeIcon size={22} />
-              ) : isPrivate ? (
-                <LockIcon size={22} />
-              ) : (
-                <HashIcon size={22} />
-              )}
-            </span>
+      {/* Chat */}
+      <main
+        style={{
+          flex: 1,
+          minWidth: 0,
+          display: "flex",
+          flexDirection: "column",
+        }}
+      >
+        <header
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: 12,
+            padding: "14px 24px",
+            background: token.colorBgContainer,
+            borderBottom: `1px solid ${token.colorBorderSecondary}`,
+          }}
+        >
+          <Flex align="center" gap={14}>
+            <Avatar
+              shape="square"
+              size={44}
+              style={{ background: token.colorPrimaryBg, color: PRIMARY }}
+              icon={
+                isGlobal ? (
+                  <GlobalOutlined />
+                ) : isPrivate ? (
+                  <LockOutlined />
+                ) : (
+                  <NumberOutlined />
+                )
+              }
+            />
 
             <div>
-              <h1 className="chat__title">{title}</h1>
-              <p className="chat__subtitle">{subtitle}</p>
+              <Title level={4} style={{ margin: 0 }}>
+                {title}
+              </Title>
+              <Text type="secondary">{subtitle}</Text>
             </div>
-          </div>
+          </Flex>
 
           {isPrivate && (
-            <div className="private-target">
-              <input
+            <Space wrap>
+              <Input
                 value={targetUserCode}
                 onChange={(event) =>
                   setTargetUserCode(
@@ -1272,327 +1562,200 @@ const App = () => {
                 aria-label="Recipient user code"
                 maxLength={4}
                 inputMode="numeric"
+                style={{ width: 150 }}
               />
 
-              <span className={`target-status target-status--${targetStatus}`}>
-                <span className="target-status__dot" />
-                {targetStatusText}
-              </span>
-            </div>
-          )}
+              {targetStatus !== "idle" && (
+                <Tag color={targetStatusMeta[targetStatus].color}>
+                  {targetStatusMeta[targetStatus].text}
+                </Tag>
+              )}
 
-          {isPrivate && callStatus === "idle" && (
-            <div className="call-actions">
-              <button
-                type="button"
-                className="call-button"
+              <Button
+                icon={<PhoneOutlined />}
                 disabled={
-                  !/^\d{4}$/.test(targetUserCode) ||
+                  !validTarget ||
                   targetStatus !== "online" ||
-                  status !== "connected"
+                  status !== "connected" ||
+                  inCall
                 }
-                onClick={handleCall}
+                onClick={() => startCall("audio")}
               >
-                Audio Call
-              </button>
+                Audio call
+              </Button>
 
-              <button
-                type="button"
-                className="call-button call-button--video"
+              <Button
+                type="primary"
+                icon={<VideoCameraOutlined />}
                 disabled={
-                  !/^\d{4}$/.test(targetUserCode) ||
+                  !validTarget ||
                   targetStatus !== "online" ||
-                  status !== "connected"
+                  status !== "connected" ||
+                  inCall
                 }
-                onClick={handleVideoCall}
+                onClick={() => startCall("video")}
               >
-                Video Call
-              </button>
-            </div>
-          )}
-
-          {isPrivate && callStatus === "outgoing" && (
-            <div className="call-actions">
-              <span className="call-status">
-                Calling {targetUserCode}…
-              </span>
-
-              <button
-                type="button"
-                className="call-button call-button--cancel"
-                onClick={() => cleanupCall(true)}
-              >
-                Cancel Call
-              </button>
-            </div>
-          )}
-
-          {isPrivate && callStatus === "incoming" && (
-            <div className="call-actions">
-              <span className="call-status">
-                Incoming {callType} call · {remoteUserCodeRef.current}
-              </span>
-
-              <button
-                type="button"
-                className="call-button"
-                onClick={handleAcceptCall}
-              >
-                Accept
-              </button>
-
-              <button
-                type="button"
-                className="call-button call-button--cancel"
-                onClick={() => cleanupCall(true)}
-              >
-                Reject
-              </button>
-            </div>
-          )}
-
-          {isPrivate && callStatus === "connected" && (
-            <div className="call-actions">
-              <span className="call-status call-status--connected">
-                <span className="call-status__dot" />
-                In call · {formatDuration(callDuration)}
-              </span>
-
-              <button
-                type="button"
-                className="call-button call-button--cancel"
-                onClick={() => cleanupCall(true)}
-              >
-                End Call
-              </button>
-            </div>
+                Video call
+              </Button>
+            </Space>
           )}
 
           {activeRoom && (
-            <button
-              type="button"
-              className="leave-button"
+            <Button
+              danger
+              icon={<LogoutOutlined />}
               onClick={leaveRoom}
               aria-label="Leave room"
             >
-              <LeaveIcon size={16} />
-              <span>Leave room</span>
-            </button>
+              Leave room
+            </Button>
           )}
         </header>
 
-        {isPrivate && callStatus !== "idle" && (
-          <section className={`call-panel call-panel--${callStatus}`}>
-            <div className="call-panel__avatar">
-              {callType === "video" ? "📹" : "☎"}
-            </div>
-
-            <p className="call-panel__eyebrow">
-              {callStatus === "incoming"
-                ? `Incoming ${callType} call`
-                : callStatus === "outgoing"
-                  ? `Calling · ${callType}`
-                  : "You're connected"}
-            </p>
-
-            <h2 className="call-panel__name">
-              User {remoteUserCodeRef.current || targetUserCode}
-            </h2>
-
-            {callType === "video" && (
-              <div className="video-call-grid">
-                <div className="video-call-grid__remote">
-                  <video
-                    ref={remoteVideoRef}
-                    autoPlay
-                    playsInline
-                  />
-
-                  <span>Remote camera</span>
-                </div>
-
-                <div className="video-call-grid__local">
-                  <video
-                    ref={localVideoRef}
-                    autoPlay
-                    muted
-                    playsInline
-                  />
-
-                  <span>You</span>
-                </div>
-              </div>
-            )}
-
-            {callStatus === "outgoing" && (
-              <p className="call-panel__detail">
-                Waiting for them to answer…
-              </p>
-            )}
-
-            {callStatus === "incoming" && (
-              <p className="call-panel__detail">
-                Someone is trying to reach you
-              </p>
-            )}
-
-            {callStatus === "connected" && (
-              <div className="call-panel__timer">
-                {formatDuration(callDuration)}
-              </div>
-            )}
-
-            {callStatus === "incoming" && (
-              <div className="call-panel__actions">
-                <button
-                  type="button"
-                  className="call-panel__button call-panel__button--accept"
-                  onClick={handleAcceptCall}
-                >
-                  Accept call
-                </button>
-
-                <button
-                  type="button"
-                  className="call-panel__button call-panel__button--reject"
-                  onClick={() => cleanupCall(true)}
-                >
-                  Reject
-                </button>
-              </div>
-            )}
-
-            {callStatus === "outgoing" && (
-              <button
-                type="button"
-                className="call-panel__button call-panel__button--reject"
-                onClick={() => cleanupCall(true)}
-              >
-                Cancel call
-              </button>
-            )}
-
-            {callStatus === "connected" && (
-              <div className="call-panel__actions">
-                <button
-                  type="button"
-                  className="call-panel__button"
-                  onClick={toggleAudio}
-                >
-                  {isAudioEnabled ? "Mute mic" : "Unmute mic"}
-                </button>
-
-                {callType === "video" && (
-                  <button
-                    type="button"
-                    className="call-panel__button"
-                    onClick={toggleVideo}
-                  >
-                    {isVideoEnabled ? "Turn camera off" : "Turn camera on"}
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  className="call-panel__button call-panel__button--reject"
-                  onClick={() => cleanupCall(true)}
-                >
-                  End call
-                </button>
-              </div>
-            )}
-          </section>
-        )}
-
-        <div className="messages" ref={messagesRef}>
+        <div
+          ref={messagesRef}
+          style={{
+            flex: 1,
+            overflowY: "auto",
+            padding: 24,
+            display: "flex",
+            flexDirection: "column",
+            gap: 16,
+          }}
+        >
           {messages.length === 0 ? (
-            <div className="empty-state">
-              <span className="empty-state__icon">
-                <BubbleIcon size={30} />
-              </span>
-
-              <h2>{emptyState.heading}</h2>
-              <p>{emptyState.detail}</p>
-            </div>
+            <Flex flex={1} align="center" justify="center">
+              <Empty
+                image={Empty.PRESENTED_IMAGE_SIMPLE}
+                description={emptyDescription}
+              />
+            </Flex>
           ) : (
-            messages.map((message) => (
-              <div
-                key={message.id}
-                className={`message ${
-                  message.author === "you" ? "message--mine" : ""
-                }`}
-              >
-                <span
-                  className={`message__avatar ${
-                    message.author === "you"
-                      ? "message__avatar--you"
-                      : ""
-                  }`}
+            messages.map((message) => {
+              const mine = message.author === "you";
+
+              return (
+                <Flex
+                  key={message.id}
+                  gap={12}
+                  align="flex-start"
+                  style={{
+                    flexDirection: mine ? "row-reverse" : "row",
+                    alignSelf: mine ? "flex-end" : "flex-start",
+                    maxWidth: "72%",
+                  }}
                 >
-                  {message.author === "you" ? avatarLetter : "G"}
-                </span>
+                  <Avatar
+                    style={{
+                      background: mine ? PRIMARY : "#8b9a99",
+                      flexShrink: 0,
+                    }}
+                  >
+                    {mine ? avatarLetter : "G"}
+                  </Avatar>
 
-                <div className="message__content">
-                  <div className="message__meta">
-                    <strong>
-                      {message.author === "you" ? displayName : "Guest"}
-                    </strong>
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      alignItems: mine ? "flex-end" : "flex-start",
+                      minWidth: 0,
+                    }}
+                  >
+                    <Space size={8} style={{ marginBottom: 4 }}>
+                      <Text strong style={{ fontSize: 13 }}>
+                        {mine ? displayName : "Guest"}
+                      </Text>
 
-                    <time>{timeFormatter.format(message.time)}</time>
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        {timeFormatter.format(message.time)}
+                      </Text>
+                    </Space>
+
+                    <div
+                      style={{
+                        padding: "10px 14px",
+                        borderRadius: mine
+                          ? "16px 4px 16px 16px"
+                          : "4px 16px 16px 16px",
+                        background: mine ? PRIMARY : token.colorBgContainer,
+                        color: mine ? "#fff" : token.colorText,
+                        border: mine
+                          ? "none"
+                          : `1px solid ${token.colorBorderSecondary}`,
+                        whiteSpace: "pre-wrap",
+                        wordBreak: "break-word",
+                      }}
+                    >
+                      {message.body}
+                    </div>
                   </div>
-
-                  <div className="message__bubble">
-                    {message.body}
-                  </div>
-                </div>
-              </div>
-            ))
+                </Flex>
+              );
+            })
           )}
         </div>
 
-        <form
-          className="composer"
-          onSubmit={(event) => {
-            event.preventDefault();
-            sendDraft();
+        <div
+          style={{
+            padding: "12px 24px 16px",
+            background: token.colorBgContainer,
+            borderTop: `1px solid ${token.colorBorderSecondary}`,
           }}
         >
-          <div className="composer__field">
-            <textarea
-              ref={composerRef}
+          <Flex gap={12} align="flex-end">
+            <Input.TextArea
+              ref={(node) => {
+                composerRef.current = node?.resizableTextArea?.textArea ?? null;
+              }}
               value={draft}
-              onChange={(event) => onDraftChange(event.target.value)}
+              onChange={(event) => setDraft(event.target.value)}
               onKeyDown={onComposerKeyDown}
               placeholder={composerPlaceholder}
               aria-label="Message"
-              rows={1}
+              autoSize={{ minRows: 1, maxRows: 5 }}
               disabled={
                 status !== "connected" ||
                 (isPrivate && !targetUserCode.trim())
               }
             />
 
-            <button
-              type="submit"
-              className="composer__send"
+            <Button
+              type="primary"
+              size="large"
               aria-label="Send message"
+              icon={<SendOutlined />}
+              onClick={sendDraft}
               disabled={
                 status !== "connected" ||
                 !draft.trim() ||
                 (isPrivate && targetStatus !== "online")
               }
-            >
-              <SendIcon size={19} />
-            </button>
-          </div>
+            />
+          </Flex>
 
-          <p className="composer__hint">
-            Enter to send · Shift + Enter for a new line
-          </p>
-        </form>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            Enter to send. Shift + Enter for a new line.
+          </Text>
+        </div>
       </main>
     </div>
   );
 };
+
+const App = () => (
+  <ConfigProvider
+    theme={{
+      token: {
+        colorPrimary: PRIMARY,
+        borderRadius: 10,
+        fontFamily:
+          "'Segoe UI', system-ui, -apple-system, Roboto, 'Helvetica Neue', sans-serif",
+      },
+    }}
+  >
+    <Pulse />
+  </ConfigProvider>
+);
 
 export default App;
