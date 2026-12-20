@@ -1,3 +1,4 @@
+
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import {
@@ -29,7 +30,7 @@ interface Message {
 type IncomingMessage = Omit<Message, "id" | "time">;
 
 interface PendingIceCandidate {
-  senderSocketId: string;
+  senderUserCode: string;
   candidate: RTCIceCandidateInit;
 }
 
@@ -38,7 +39,6 @@ const PRIVATE_KEY = "private";
 const ROOM_PREFIX = "room:";
 
 const roomKey = (room: string) => `${ROOM_PREFIX}${room}`;
-
 const roomFromKey = (key: string) =>
   key.startsWith(ROOM_PREFIX) ? key.slice(ROOM_PREFIX.length) : "";
 
@@ -47,36 +47,47 @@ const timeFormatter = new Intl.DateTimeFormat(undefined, {
   minute: "2-digit",
 });
 
-const readDisplayName = () => {
+const readStorage = (key: string, fallback: string) => {
   try {
-    return localStorage.getItem("pulse-display-name") || "You";
+    return localStorage.getItem(key) || fallback;
   } catch {
-    return "You";
+    return fallback;
   }
 };
 
 const App = () => {
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
   const [socketId, setSocketId] = useState("");
+
+  const [userCode, setUserCode] = useState(() =>
+    readStorage("pulse-user-code", "1001"),
+  );
+  const [targetUserCode, setTargetUserCode] = useState("");
+
   const [active, setActive] = useState(GLOBAL_KEY);
   const [rooms, setRooms] = useState<string[]>([]);
-  const [conversations, setConversations] = useState<Record<string, Message[]>>(
-    {
-      [GLOBAL_KEY]: [],
-      [PRIVATE_KEY]: [],
-    },
-  );
+  const [conversations, setConversations] = useState<Record<string, Message[]>>({
+    [GLOBAL_KEY]: [],
+    [PRIVATE_KEY]: [],
+  });
+
   const [unread, setUnread] = useState<Record<string, number>>({});
   const [draft, setDraft] = useState("");
   const [roomDraft, setRoomDraft] = useState("");
-  const [displayName, setDisplayName] = useState(readDisplayName);
-  const [targetSocketId, setTargetSocketId] = useState("");
+  const [displayName, setDisplayName] = useState(() =>
+    readStorage("pulse-display-name", "You"),
+  );
+
   const [targetCheck, setTargetCheck] = useState<{
     id: string;
     online: boolean;
   } | null>(null);
+
   const [copiedId, setCopiedId] = useState(false);
   const [callStatus, setCallStatus] = useState<CallStatus>("idle");
+  const [callStartedAt, setCallStartedAt] = useState<number | null>(null);
+  const [callDuration, setCallDuration] = useState(0);
+  const [currentTime, setCurrentTime] = useState(Date.now());
 
   const activeRef = useRef(active);
   const callStatusRef = useRef<CallStatus>("idle");
@@ -92,7 +103,7 @@ const App = () => {
   const peerConnectionRef = useRef<RTCPeerConnection | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const incomingOfferRef = useRef<RTCSessionDescriptionInit | null>(null);
-  const remoteSocketIdRef = useRef("");
+  const remoteUserCodeRef = useRef("");
   const pendingIceCandidatesRef = useRef<PendingIceCandidate[]>([]);
 
   const messages = useMemo(
@@ -103,20 +114,21 @@ const App = () => {
   const activeRoom = roomFromKey(active);
   const isGlobal = active === GLOBAL_KEY;
   const isPrivate = active === PRIVATE_KEY;
+
   const avatarLetter = displayName.trim().charAt(0).toUpperCase() || "Y";
 
   const targetStatus: TargetStatus =
-    !targetSocketId.trim() || status !== "connected"
+    !targetUserCode.trim() || status !== "connected"
       ? "idle"
-      : targetCheck?.id === targetSocketId.trim()
+      : targetCheck?.id === targetUserCode.trim()
         ? targetCheck.online
           ? "online"
           : "offline"
         : "checking";
 
-  const setCallState = useCallback((nextStatus: CallStatus) => {
-    callStatusRef.current = nextStatus;
-    setCallStatus(nextStatus);
+  const setCallState = useCallback((next: CallStatus) => {
+    callStatusRef.current = next;
+    setCallStatus(next);
   }, []);
 
   const appendMessage = useCallback((key: string, message: IncomingMessage) => {
@@ -139,20 +151,20 @@ const App = () => {
     }
   }, []);
 
-  // Apply ICE candidates received before remote SDP was available.
   const addPendingIceCandidates = useCallback(
     async (peerConnection: RTCPeerConnection) => {
-      const remoteSocketId = remoteSocketIdRef.current;
+      const remoteCode = remoteUserCodeRef.current;
 
-      const matchingCandidates = pendingIceCandidatesRef.current.filter(
-        (item) => item.senderSocketId === remoteSocketId,
+      const matching = pendingIceCandidatesRef.current.filter(
+        (item) => item.senderUserCode === remoteCode,
       );
 
-      pendingIceCandidatesRef.current = pendingIceCandidatesRef.current.filter(
-        (item) => item.senderSocketId !== remoteSocketId,
-      );
+      pendingIceCandidatesRef.current =
+        pendingIceCandidatesRef.current.filter(
+          (item) => item.senderUserCode !== remoteCode,
+        );
 
-      for (const item of matchingCandidates) {
+      for (const item of matching) {
         try {
           await peerConnection.addIceCandidate(item.candidate);
         } catch (error) {
@@ -163,16 +175,14 @@ const App = () => {
     [],
   );
 
-  // Release all call resources.
+  // Clean up microphone, audio, and peer connection.
   const cleanupCall = useCallback(
     (notifyPeer = false) => {
-      const remoteSocketId = remoteSocketIdRef.current;
+      const remoteCode = remoteUserCodeRef.current;
 
-      if (notifyPeer && remoteSocketId && socket.connected) {
-        console.log("Sending call hangup to:", remoteSocketId);
-
+      if (notifyPeer && remoteCode && socket.connected) {
         socket.emit("hangup_call", {
-          targetSocketId: remoteSocketId,
+          targetUserCode: remoteCode,
         });
       }
 
@@ -188,25 +198,25 @@ const App = () => {
       }
 
       if (remoteAudioRef.current) {
+        remoteAudioRef.current.pause();
         remoteAudioRef.current.srcObject = null;
       }
 
       incomingOfferRef.current = null;
       pendingIceCandidatesRef.current = [];
-      remoteSocketIdRef.current = "";
+      remoteUserCodeRef.current = "";
 
+      setCallStartedAt(null);
+      setCallDuration(0);
       setCallState("idle");
     },
     [setCallState],
   );
 
-  // Create the WebRTC peer connection.
   const createPeerConnection = () => {
     const peerConnection = new RTCPeerConnection({
       iceServers: [
-        {
-          urls: "stun:stun.l.google.com:19302",
-        },
+        { urls: "stun:stun.l.google.com:19302" },
       ],
     });
 
@@ -225,9 +235,10 @@ const App = () => {
     };
 
     peerConnection.onconnectionstatechange = () => {
-      console.log("WebRTC connection state:", peerConnection.connectionState);
+      console.log("WebRTC connection:", peerConnection.connectionState);
 
       if (peerConnection.connectionState === "connected") {
+        setCallStartedAt(Date.now());
         setCallState("connected");
       }
 
@@ -242,11 +253,9 @@ const App = () => {
     };
 
     peerConnection.onicecandidate = (event) => {
-      if (event.candidate && remoteSocketIdRef.current) {
-        console.log("Sending ICE candidate to:", remoteSocketIdRef.current);
-
+      if (event.candidate && remoteUserCodeRef.current) {
         socket.emit("ice_candidate", {
-          targetSocketId: remoteSocketIdRef.current,
+          targetUserCode: remoteUserCodeRef.current,
           candidate: event.candidate.toJSON(),
         });
       }
@@ -257,14 +266,14 @@ const App = () => {
 
   // Start an outgoing call.
   const handleCall = async () => {
-    const target = targetSocketId.trim();
+    const target = targetUserCode.trim();
 
-    if (!target) {
-      alert("Please select a user to call");
+    if (!/^\d{4}$/.test(target)) {
+      alert("Enter a valid 4-digit user code");
       return;
     }
 
-    if (target === socket.id) {
+    if (target === userCode) {
       alert("You cannot call yourself");
       return;
     }
@@ -276,17 +285,11 @@ const App = () => {
 
     if (callStatusRef.current !== "idle") return;
 
-    // Reserve the call state before awaiting microphone permission.
     setCallState("outgoing");
-    remoteSocketIdRef.current = target;
+    remoteUserCodeRef.current = target;
     pendingIceCandidatesRef.current = [];
 
     try {
-      console.log("Starting audio call:", {
-        from: socket.id,
-        to: target,
-      });
-
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: true,
       });
@@ -300,18 +303,14 @@ const App = () => {
       });
 
       const offer = await peerConnection.createOffer();
-
       await peerConnection.setLocalDescription(offer);
 
-      console.log("Sending WebRTC offer:", {
-        from: socket.id,
-        to: target,
-      });
-
       socket.emit("webrtc_offer", {
-        targetSocketId: target,
+        targetUserCode: target,
         offer: peerConnection.localDescription,
       });
+
+      console.log("WebRTC offer sent to:", target);
     } catch (error) {
       console.error("Error starting call:", error);
       cleanupCall(false);
@@ -323,13 +322,11 @@ const App = () => {
   const handleAcceptCall = async () => {
     try {
       const offer = incomingOfferRef.current;
-      const target = remoteSocketIdRef.current;
+      const target = remoteUserCodeRef.current;
 
       if (!offer || !target) {
         throw new Error("Incoming call information is missing");
       }
-
-      console.log("Accepting call from:", target);
 
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: true,
@@ -347,11 +344,10 @@ const App = () => {
       });
 
       const answer = await peerConnection.createAnswer();
-
       await peerConnection.setLocalDescription(answer);
 
       socket.emit("webrtc_answer", {
-        targetSocketId: target,
+        targetUserCode: target,
         answer: peerConnection.localDescription,
       });
 
@@ -367,23 +363,49 @@ const App = () => {
     activeRef.current = active;
   }, [active]);
 
+  // Register this browser with its 4-digit user code.
+  useEffect(() => {
+    try {
+      localStorage.setItem("pulse-user-code", userCode);
+    } catch {
+      // Storage is optional.
+    }
+  }, [userCode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("pulse-display-name", displayName);
+    } catch {
+      // Storage is optional.
+    }
+  }, [displayName]);
+
   // Socket.IO event listeners.
   useEffect(() => {
     const onConnect = () => {
       setStatus("connected");
       setSocketId(socket.id ?? "");
+
+      socket.emit("register_user", userCode, (response: {
+        success: boolean;
+        message?: string;
+      }) => {
+        if (!response?.success) {
+          console.error("User registration failed:", response?.message);
+        } else {
+          console.log("Registered user code:", userCode);
+        }
+      });
+
       console.log("Socket connected:", socket.id);
     };
 
     const onDisconnect = () => {
-      console.log("Socket disconnected");
-
       setStatus("disconnected");
       setSocketId("");
       setCopiedId(false);
       pendingGlobal.current = [];
       pendingRooms.current = {};
-
       cleanupCall(false);
     };
 
@@ -392,10 +414,7 @@ const App = () => {
       setStatus("disconnected");
     };
 
-    const onPrivateMessage = (data: {
-      senderSocketId: string;
-      message: string;
-    }) => {
+    const onPrivateMessage = (data: { message: string }) => {
       appendMessage(PRIVATE_KEY, {
         body: data.message,
         author: "guest",
@@ -404,7 +423,6 @@ const App = () => {
 
     const onGlobalMessage = (data: { message: string }) => {
       const mine = pendingGlobal.current[0] === data.message;
-
       if (mine) pendingGlobal.current.shift();
 
       appendMessage(GLOBAL_KEY, {
@@ -417,9 +435,7 @@ const App = () => {
       setRooms((previous) =>
         previous.includes(data.room) ? previous : [...previous, data.room],
       );
-
       setActive(roomKey(data.room));
-
       setUnread((previous) => ({
         ...previous,
         [roomKey(data.room)]: 0,
@@ -428,7 +444,6 @@ const App = () => {
 
     const onLeftRoom = (data: { room: string }) => {
       setRooms((previous) => previous.filter((room) => room !== data.room));
-
       delete pendingRooms.current[data.room];
 
       setActive((previous) =>
@@ -439,7 +454,6 @@ const App = () => {
     const onRoomMessage = (data: { room: string; message: string }) => {
       const queue = pendingRooms.current[data.room] ?? [];
       const mine = queue[0] === data.message;
-
       if (mine) queue.shift();
 
       appendMessage(roomKey(data.room), {
@@ -448,12 +462,11 @@ const App = () => {
       });
     };
 
-    // Incoming WebRTC offer.
     const handleWebRTCOffer = (data: {
-      callerSocketId: string;
+      callerUserCode: string;
       offer: RTCSessionDescriptionInit;
     }) => {
-      console.log("Incoming WebRTC offer received:", data);
+      console.log("Incoming call from:", data.callerUserCode);
 
       if (callStatusRef.current !== "idle") {
         console.warn("Already handling another call");
@@ -461,66 +474,50 @@ const App = () => {
       }
 
       incomingOfferRef.current = data.offer;
-      remoteSocketIdRef.current = data.callerSocketId;
+      remoteUserCodeRef.current = data.callerUserCode;
 
-      setTargetSocketId(data.callerSocketId);
+      setTargetUserCode(data.callerUserCode);
       setCallState("incoming");
-
-      console.log("Incoming call state updated");
     };
 
-    // Incoming WebRTC answer.
     const handleWebRTCAnswer = async (data: {
-      receiverSocketId: string;
+      receiverUserCode: string;
       answer: RTCSessionDescriptionInit;
     }) => {
-      console.log("WebRTC answer received:", data);
-
-      if (data.receiverSocketId !== remoteSocketIdRef.current) {
-        console.warn("Answer received from an unexpected socket");
-        return;
-      }
+      if (data.receiverUserCode !== remoteUserCodeRef.current) return;
 
       const peerConnection = peerConnectionRef.current;
-
-      if (!peerConnection) {
-        console.error("Peer connection not found");
-        return;
-      }
+      if (!peerConnection) return;
 
       try {
         await peerConnection.setRemoteDescription(data.answer);
         await addPendingIceCandidates(peerConnection);
-
-        console.log("WebRTC answer applied successfully");
+        console.log("WebRTC answer applied");
       } catch (error) {
-        console.error("Failed to apply WebRTC answer:", error);
+        console.error("Failed to apply answer:", error);
         cleanupCall(false);
       }
     };
 
-    // Incoming ICE candidate.
     const handleICECandidate = async (data: {
-      senderSocketId: string;
+      senderUserCode: string;
       candidate: RTCIceCandidateInit;
     }) => {
-      console.log("ICE candidate received from:", data.senderSocketId);
-
-      if (!remoteSocketIdRef.current) {
-        pendingIceCandidatesRef.current.push({
-          senderSocketId: data.senderSocketId,
-          candidate: data.candidate,
-        });
+      if (data.senderUserCode !== remoteUserCodeRef.current) {
+        if (!remoteUserCodeRef.current) {
+          pendingIceCandidatesRef.current.push({
+            senderUserCode: data.senderUserCode,
+            candidate: data.candidate,
+          });
+        }
         return;
       }
-
-      if (data.senderSocketId !== remoteSocketIdRef.current) return;
 
       const peerConnection = peerConnectionRef.current;
 
       if (!peerConnection || !peerConnection.remoteDescription) {
         pendingIceCandidatesRef.current.push({
-          senderSocketId: data.senderSocketId,
+          senderUserCode: data.senderUserCode,
           candidate: data.candidate,
         });
         return;
@@ -528,18 +525,13 @@ const App = () => {
 
       try {
         await peerConnection.addIceCandidate(data.candidate);
-        console.log("ICE candidate added successfully");
       } catch (error) {
         console.error("Failed to add ICE candidate:", error);
       }
     };
 
-    // Remote user ended or rejected the call.
-    const handleRemoteHangup = (data: { callerSocketId: string }) => {
-      console.log("Remote hangup received:", data);
-
-      if (data.callerSocketId !== remoteSocketIdRef.current) return;
-
+    const handleRemoteHangup = (data: { callerUserCode: string }) => {
+      if (data.callerUserCode !== remoteUserCodeRef.current) return;
       cleanupCall(false);
     };
 
@@ -582,17 +574,26 @@ const App = () => {
 
       socket.disconnect();
     };
-  }, [appendMessage, addPendingIceCandidates, cleanupCall, setCallState]);
+  }, [
+    userCode,
+    appendMessage,
+    addPendingIceCandidates,
+    cleanupCall,
+    setCallState,
+  ]);
 
-  // Check recipient availability.
+  // Check whether the recipient's 4-digit code is online.
   useEffect(() => {
-    const target = targetSocketId.trim();
+    const target = targetUserCode.trim();
 
-    if (!target || status !== "connected") return;
+    if (!/^\d{4}$/.test(target) || status !== "connected") {
+      setTargetCheck(null);
+      return;
+    }
 
     let cancelled = false;
 
-    socket.emit("check_socket", target, (response: { online: boolean }) => {
+    socket.emit("check_user_code", target, (response: { online: boolean }) => {
       if (!cancelled) {
         setTargetCheck({
           id: target,
@@ -604,27 +605,78 @@ const App = () => {
     return () => {
       cancelled = true;
     };
-  }, [targetSocketId, status]);
+  }, [targetUserCode, status]);
 
+  // Call duration timer.
   useEffect(() => {
+    if (callStatus !== "connected" || !callStartedAt) return;
+
+    const updateDuration = () => {
+      setCallDuration(Math.floor((Date.now() - callStartedAt) / 1000));
+    };
+
+    updateDuration();
+    const interval = window.setInterval(updateDuration, 1000);
+
+    return () => window.clearInterval(interval);
+  }, [callStatus, callStartedAt]);
+
+  // Play a ringtone while an incoming call is waiting.
+  useEffect(() => {
+    if (callStatus !== "incoming") return;
+
+    let audioContext: AudioContext | null = null;
+    let interval: number | undefined;
+
+    const playTone = () => {
+      if (!audioContext || audioContext.state !== "running") return;
+
+      const oscillator = audioContext.createOscillator();
+      const gain = audioContext.createGain();
+
+      oscillator.type = "sine";
+      oscillator.frequency.value = 440;
+      gain.gain.setValueAtTime(0.0001, audioContext.currentTime);
+      gain.gain.exponentialRampToValueAtTime(
+        0.12,
+        audioContext.currentTime + 0.03,
+      );
+      gain.gain.exponentialRampToValueAtTime(
+        0.0001,
+        audioContext.currentTime + 0.35,
+      );
+
+      oscillator.connect(gain);
+      gain.connect(audioContext.destination);
+
+      oscillator.start();
+      oscillator.stop(audioContext.currentTime + 0.36);
+    };
+
     try {
-      localStorage.setItem("pulse-display-name", displayName);
-    } catch {
-      // Storage is optional.
+      audioContext = new AudioContext();
+
+      audioContext.resume().then(() => {
+        playTone();
+        interval = window.setInterval(playTone, 1100);
+      });
+    } catch (error) {
+      console.error("Unable to start ringtone:", error);
     }
-  }, [displayName]);
+
+    return () => {
+      if (interval) window.clearInterval(interval);
+      audioContext?.close();
+    };
+  }, [callStatus]);
 
   useEffect(() => {
     const element = messagesRef.current;
-
-    if (element) {
-      element.scrollTop = element.scrollHeight;
-    }
+    if (element) element.scrollTop = element.scrollHeight;
   }, [active, messages]);
 
   useEffect(() => {
     const element = composerRef.current;
-
     if (!element) return;
 
     element.style.height = "auto";
@@ -646,43 +698,14 @@ const App = () => {
   const copySocketId = useCallback(async () => {
     if (!socketId) return;
 
-    const fallbackCopy = () => {
-      const helper = document.createElement("textarea");
-
-      helper.value = socketId;
-      helper.setAttribute("readonly", "");
-      helper.style.position = "fixed";
-      helper.style.opacity = "0";
-
-      document.body.appendChild(helper);
-      helper.select();
-
-      const copied = document.execCommand("copy");
-      helper.remove();
-
-      return copied;
-    };
-
     try {
-      let copied = false;
-
-      if (navigator.clipboard?.writeText) {
-        try {
-          await navigator.clipboard.writeText(socketId);
-          copied = true;
-        } catch {
-          // Use fallback.
-        }
-      }
-
-      if (!copied && !fallbackCopy()) {
-        throw new Error("Copy was blocked");
-      }
-
+      await navigator.clipboard.writeText(socketId);
       setCopiedId(true);
       window.clearTimeout(copyResetRef.current);
-
-      copyResetRef.current = window.setTimeout(() => setCopiedId(false), 1600);
+      copyResetRef.current = window.setTimeout(
+        () => setCopiedId(false),
+        1600,
+      );
     } catch {
       setCopiedId(false);
     }
@@ -690,18 +713,12 @@ const App = () => {
 
   const selectConversation = (key: string) => {
     setActive(key);
-
-    setUnread((previous) => ({
-      ...previous,
-      [key]: 0,
-    }));
+    setUnread((previous) => ({ ...previous, [key]: 0 }));
   };
 
-  const connectToSocket = (event: FormEvent<HTMLFormElement>) => {
+  const connectToUser = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-
-    if (!targetSocketId.trim()) return;
-
+    if (!/^\d{4}$/.test(targetUserCode.trim())) return;
     selectConversation(PRIVATE_KEY);
   };
 
@@ -709,7 +726,6 @@ const App = () => {
     event.preventDefault();
 
     const room = roomDraft.trim().replace(/^#/, "").trim();
-
     if (!room) return;
 
     if (rooms.includes(room)) {
@@ -722,23 +738,20 @@ const App = () => {
   };
 
   const leaveRoom = () => {
-    if (!activeRoom) return;
-
-    socket.emit("leave_room", activeRoom);
+    if (activeRoom) socket.emit("leave_room", activeRoom);
   };
 
   const sendDraft = () => {
     const body = draft.trim();
-
     if (!body || !socket.connected) return;
 
     if (isPrivate) {
-      const target = targetSocketId.trim();
+      const target = targetUserCode.trim();
 
       if (!target || targetStatus !== "online") return;
 
       socket.emit("send_private_message", {
-        targetSocketId: target,
+        targetUserCode: target,
         message: body,
       });
 
@@ -751,7 +764,6 @@ const App = () => {
       socket.emit("send_message", body);
     } else {
       const queue = pendingRooms.current[activeRoom] ?? [];
-
       queue.push(body);
       pendingRooms.current[activeRoom] = queue;
 
@@ -771,6 +783,15 @@ const App = () => {
     }
   };
 
+  const formatDuration = (seconds: number) => {
+    const minutes = Math.floor(seconds / 60);
+    const remainingSeconds = seconds % 60;
+
+    return `${String(minutes).padStart(2, "0")}:${String(
+      remainingSeconds,
+    ).padStart(2, "0")}`;
+  };
+
   const title = isGlobal
     ? "Global chat"
     : isPrivate
@@ -780,9 +801,9 @@ const App = () => {
   const subtitle = isGlobal
     ? "A shared space for everyone online"
     : isPrivate
-      ? targetSocketId.trim()
-        ? `Direct message to ${targetSocketId.trim()}`
-        : "Enter the recipient's Socket ID below"
+      ? targetUserCode.trim()
+        ? `Direct message · User ${targetUserCode}`
+        : "Enter a 4-digit user code"
       : `Room · ${activeRoom}`;
 
   const targetStatusText =
@@ -801,9 +822,9 @@ const App = () => {
         ? "Recipient is offline…"
         : targetStatus === "checking"
           ? "Checking recipient…"
-          : targetSocketId.trim()
+          : targetUserCode.trim()
             ? "Send a private message…"
-            : "Enter recipient Socket ID first…"
+            : "Enter recipient code first…"
       : `Message #${activeRoom}…`;
 
   const emptyState = isGlobal
@@ -814,8 +835,7 @@ const App = () => {
     : isPrivate
       ? {
           heading: "Start a private conversation",
-          detail:
-            "Enter another connected client's Socket ID and send them a private message.",
+          detail: "Enter another user's 4-digit code to connect.",
         }
       : {
           heading: `#${activeRoom} is quiet`,
@@ -824,7 +844,7 @@ const App = () => {
 
   return (
     <div className="app">
-      <audio ref={remoteAudioRef} autoPlay />
+      <audio ref={remoteAudioRef} autoPlay playsInline />
 
       <aside className="sidebar">
         <div className="brand">
@@ -854,9 +874,6 @@ const App = () => {
                   ? "Connecting…"
                   : "Disconnected"}
             </span>
-            {status === "connected" && (
-              <span className="connection__id">{socketId.slice(0, 6)}</span>
-            )}
           </button>
 
           {status === "connected" && (
@@ -864,11 +881,8 @@ const App = () => {
               type="button"
               className={`copy-id ${copiedId ? "is-copied" : ""}`}
               onClick={copySocketId}
-              disabled={!socketId}
-              title={
-                copiedId ? "Copied to clipboard" : `Copy Socket ID: ${socketId}`
-              }
-              aria-label={copiedId ? "Socket ID copied" : "Copy my Socket ID"}
+              title="Copy technical Socket ID"
+              aria-label="Copy technical Socket ID"
             >
               {copiedId ? <CheckIcon size={15} /> : <CopyIcon size={15} />}
               <span>{copiedId ? "Copied" : "Copy ID"}</span>
@@ -876,28 +890,46 @@ const App = () => {
           )}
         </div>
 
-        {!isPrivate && (
-          <>
-            <form className="target-form" onSubmit={connectToSocket}>
-              <input
-                value={targetSocketId}
-                onChange={(event) => setTargetSocketId(event.target.value)}
-                placeholder="Paste their Socket ID"
-                aria-label="Paste recipient Socket ID"
-                maxLength={64}
-              />
-              <button type="submit" disabled={!targetSocketId.trim()}>
-                Connect
-              </button>
-            </form>
+        <div className="user-code-panel">
+          <label htmlFor="my-user-code">Your 4-digit code</label>
+          <input
+            id="my-user-code"
+            value={userCode}
+            maxLength={4}
+            inputMode="numeric"
+            onChange={(event) =>
+              setUserCode(event.target.value.replace(/\D/g, "").slice(0, 4))
+            }
+            disabled={status === "connected"}
+          />
+          <small>Use this code on another device to reach you.</small>
+        </div>
 
-            {targetSocketId.trim() && (
-              <p className={`target-status target-status--${targetStatus}`}>
-                <span className="target-status__dot" />
-                {targetStatusText}
-              </p>
-            )}
-          </>
+        {!isPrivate && (
+          <form className="target-form" onSubmit={connectToUser}>
+            <input
+              value={targetUserCode}
+              onChange={(event) =>
+                setTargetUserCode(
+                  event.target.value.replace(/\D/g, "").slice(0, 4),
+                )
+              }
+              placeholder="Enter 4-digit user code"
+              aria-label="Recipient user code"
+              maxLength={4}
+              inputMode="numeric"
+            />
+            <button type="submit" disabled={!/^\d{4}$/.test(targetUserCode)}>
+              Connect
+            </button>
+          </form>
+        )}
+
+        {targetUserCode.trim() && (
+          <p className={`target-status target-status--${targetStatus}`}>
+            <span className="target-status__dot" />
+            {targetStatusText}
+          </p>
         )}
 
         <nav className="nav">
@@ -1016,78 +1048,90 @@ const App = () => {
           {isPrivate && (
             <div className="private-target">
               <input
-                value={targetSocketId}
-                onChange={(event) => setTargetSocketId(event.target.value)}
-                placeholder="Recipient Socket ID"
-                aria-label="Recipient Socket ID"
+                value={targetUserCode}
+                onChange={(event) =>
+                  setTargetUserCode(
+                    event.target.value.replace(/\D/g, "").slice(0, 4),
+                  )
+                }
+                placeholder="Recipient code"
+                aria-label="Recipient user code"
+                maxLength={4}
+                inputMode="numeric"
               />
-              {targetSocketId.trim() && (
-                <span
-                  className={`target-status target-status--${targetStatus}`}
-                >
-                  <span className="target-status__dot" />
-                  {targetStatusText}
-                </span>
-              )}
+              <span
+                className={`target-status target-status--${targetStatus}`}
+              >
+                <span className="target-status__dot" />
+                {targetStatusText}
+              </span>
             </div>
           )}
 
-          {isPrivate && (
-            <>
-              {callStatus === "idle" && (
-                <button
-                  type="button"
-                  className="call-button"
-                  disabled={!targetSocketId.trim() || status !== "connected"}
-                  onClick={handleCall}
-                >
-                  Audio Call
-                </button>
-              )}
+          {isPrivate && callStatus === "idle" && (
+            <button
+              type="button"
+              className="call-button"
+              disabled={
+                !/^\d{4}$/.test(targetUserCode) ||
+                targetStatus !== "online" ||
+                status !== "connected"
+              }
+              onClick={handleCall}
+            >
+              <span>☎</span> Audio Call
+            </button>
+          )}
 
-              {callStatus === "outgoing" && (
-                <button
-                  type="button"
-                  className="call-button call-button--cancel"
-                  onClick={() => cleanupCall(true)}
-                >
-                  Cancel Call
-                </button>
-              )}
+          {isPrivate && callStatus === "outgoing" && (
+            <div className="call-actions">
+              <span className="call-status">Calling {targetUserCode}…</span>
+              <button
+                type="button"
+                className="call-button call-button--cancel"
+                onClick={() => cleanupCall(true)}
+              >
+                Cancel Call
+              </button>
+            </div>
+          )}
 
-              {callStatus === "incoming" && (
-                <div className="call-actions">
-                  <button
-                    type="button"
-                    className="call-button"
-                    onClick={handleAcceptCall}
-                  >
-                    Accept
-                  </button>
+          {isPrivate && callStatus === "incoming" && (
+            <div className="call-actions">
+              <span className="call-status">
+                Incoming call · {remoteUserCodeRef.current}
+              </span>
+              <button
+                type="button"
+                className="call-button"
+                onClick={handleAcceptCall}
+              >
+                Accept
+              </button>
+              <button
+                type="button"
+                className="call-button call-button--cancel"
+                onClick={() => cleanupCall(true)}
+              >
+                Reject
+              </button>
+            </div>
+          )}
 
-                  <button
-                    type="button"
-                    className="call-button call-button--cancel"
-                    onClick={() => cleanupCall(true)}
-                  >
-                    Reject
-                  </button>
-                </div>
-              )}
-
-              {callStatus === "connected" && (
-                <div className="call-actions">
-                  <span className="call-status">Call connected</span>
-                  <button
-                    type="button"
-                    className="call-button call-button--cancel"
-                    onClick={() => cleanupCall(true)}
-                  >
-                    End Call
-                  </button>
-                </div>
-              )}
-            </>
+          {isPrivate && callStatus === "connected" && (
+            <div className="call-actions">
+              <span className="call-status call-status--connected">
+                <span className="call-status__dot" />
+                In call · {formatDuration(callDuration)}
+              </span>
+              <button
+                type="button"
+                className="call-button call-button--cancel"
+                onClick={() => cleanupCall(true)}
+              >
+                End Call
+              </button>
+            </div>
           )}
 
           {activeRoom && (
@@ -1102,6 +1146,78 @@ const App = () => {
             </button>
           )}
         </header>
+
+        {isPrivate && callStatus !== "idle" && (
+          <section className={`call-panel call-panel--${callStatus}`}>
+            <div className="call-panel__avatar">
+              {callStatus === "incoming" ? "☎" : "♪"}
+            </div>
+
+            <p className="call-panel__eyebrow">
+              {callStatus === "incoming"
+                ? "Incoming audio call"
+                : callStatus === "outgoing"
+                  ? "Calling"
+                  : "You're connected"}
+            </p>
+
+            <h2 className="call-panel__name">
+              User {remoteUserCodeRef.current || targetUserCode}
+            </h2>
+
+            <p className="call-panel__detail">
+              {callStatus === "incoming"
+                ? "Someone is trying to reach you"
+                : callStatus === "outgoing"
+                  ? "Waiting for them to answer…"
+                  : formatDuration(callDuration)}
+            </p>
+
+            {callStatus === "incoming" && (
+              <div className="call-panel__actions">
+                <button
+                  type="button"
+                  className="call-panel__button call-panel__button--accept"
+                  onClick={handleAcceptCall}
+                >
+                  Accept call
+                </button>
+                <button
+                  type="button"
+                  className="call-panel__button call-panel__button--reject"
+                  onClick={() => cleanupCall(true)}
+                >
+                  Reject
+                </button>
+              </div>
+            )}
+
+            {callStatus === "outgoing" && (
+              <button
+                type="button"
+                className="call-panel__button call-panel__button--reject"
+                onClick={() => cleanupCall(true)}
+              >
+                Cancel call
+              </button>
+            )}
+
+            {callStatus === "connected" && (
+              <>
+                <div className="call-panel__timer">
+                  {formatDuration(callDuration)}
+                </div>
+                <button
+                  type="button"
+                  className="call-panel__button call-panel__button--reject"
+                  onClick={() => cleanupCall(true)}
+                >
+                  End call
+                </button>
+              </>
+            )}
+          </section>
+        )}
 
         <div className="messages" ref={messagesRef}>
           {messages.length === 0 ? (
@@ -1134,7 +1250,6 @@ const App = () => {
                       {message.author === "you" ? displayName : "Guest"}
                     </strong>
                     <time>{timeFormatter.format(message.time)}</time>
-                    {message.echo && <span className="message__tag">echo</span>}
                   </div>
                   <div className="message__bubble">{message.body}</div>
                 </div>
@@ -1160,7 +1275,8 @@ const App = () => {
               aria-label="Message"
               rows={1}
               disabled={
-                status !== "connected" || (isPrivate && !targetSocketId.trim())
+                status !== "connected" ||
+                (isPrivate && !targetUserCode.trim())
               }
             />
 

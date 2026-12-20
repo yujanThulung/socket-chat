@@ -148,15 +148,15 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   handleWebRTCOffer(
     @MessageBody()
     data: {
-      targetSocketId: string;
+      targetUserCode: string;
       offer: RTCSessionDescriptionInit;
     },
     @ConnectedSocket() client: Socket,
   ) {
-    this.server.to(data.targetSocketId).emit('webrtc_offer', {
+    this.server.to(`user:${data.targetUserCode}`).emit('webrtc_offer', {
       callerSocketId: client.id,
       offer: data.offer,
-    })
+    });
   }
 
   @SubscribeMessage('webrtc_answer')
@@ -201,5 +201,22 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     this.server.to(data.targetSocketId).emit('call_hangup', {
       callerSocketId: client.id,
     });
+  }
+
+  @SubscribeMessage('register_user')
+  handleRegisterUser(
+    @MessageBody() userCode: string,
+    @ConnectedSocket() client: Socket,
+  ) {
+    if (!/^\d{4}$/.test(userCode)) {
+      return { success: false, message: 'User code must be 4 digits' };
+    }
+
+    client.data.userCode = userCode;
+    client.join(`user:${userCode}`);
+
+    console.log(`${userCode} registered with socket ${client.id}`);
+
+    return { sucess: true, userCode };
   }
 }

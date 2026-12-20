@@ -936,3 +936,164 @@
     display: none;
   }
 }
+
+
+.user-code-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 14px;
+  margin: 14px 0;
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: 12px;
+}
+
+.user-code-panel label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted, #777);
+}
+
+.user-code-panel input {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: 8px;
+  background: var(--surface, #fff);
+  color: inherit;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 5px;
+}
+
+.user-code-panel small {
+  font-size: 11px;
+  color: var(--muted, #777);
+}
+
+.call-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.call-status {
+  font-size: 13px;
+  color: var(--muted, #777);
+}
+
+.call-status--connected {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: #16a34a;
+  font-weight: 600;
+}
+
+.call-status__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #16a34a;
+}
+
+.call-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-height: 310px;
+  margin: 20px;
+  padding: 30px 20px;
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: 20px;
+  background: var(--surface, #fff);
+  text-align: center;
+}
+
+.call-panel__avatar {
+  display: grid;
+  place-items: center;
+  width: 88px;
+  height: 88px;
+  border-radius: 50%;
+  background: #e0e7ff;
+  color: #4338ca;
+  font-size: 32px;
+  animation: call-avatar-pulse 2s ease-in-out infinite;
+}
+
+.call-panel--connected .call-panel__avatar {
+  background: #dcfce7;
+  color: #15803d;
+  animation: none;
+}
+
+.call-panel__eyebrow {
+  margin: 8px 0 0;
+  color: var(--muted, #777);
+  font-size: 13px;
+}
+
+.call-panel__name {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 700;
+}
+
+.call-panel__detail {
+  margin: 0;
+  color: var(--muted, #777);
+  font-size: 14px;
+}
+
+.call-panel__timer {
+  margin: 5px 0;
+  font-size: 28px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.call-panel__actions {
+  display: flex;
+  gap: 12px;
+  margin-top: 15px;
+}
+
+.call-panel__button {
+  min-width: 120px;
+  padding: 12px 20px;
+  border: 0;
+  border-radius: 999px;
+  color: white;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.call-panel__button--accept {
+  background: #16a34a;
+}
+
+.call-panel__button--reject {
+  background: #dc2626;
+}
+
+.call-panel__button:hover {
+  filter: brightness(0.92);
+}
+
+.call-panel__button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+@keyframes call-avatar-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(99, 102, 241, 0.25);
+  }
+  50% {
+    box-shadow: 0 0 0 18px rgba(99, 102, 241, 0);
+  }
+}
