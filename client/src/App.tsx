@@ -1,4 +1,3 @@
-
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import {
@@ -18,6 +17,7 @@ import "./App.css";
 type ConnectionStatus = "connecting" | "connected" | "disconnected";
 type TargetStatus = "idle" | "checking" | "online" | "offline";
 type CallStatus = "idle" | "outgoing" | "incoming" | "connected";
+type CallType = "audio" | "video";
 
 interface Message {
   id: string;
@@ -39,6 +39,7 @@ const PRIVATE_KEY = "private";
 const ROOM_PREFIX = "room:";
 
 const roomKey = (room: string) => `${ROOM_PREFIX}${room}`;
+
 const roomFromKey = (key: string) =>
   key.startsWith(ROOM_PREFIX) ? key.slice(ROOM_PREFIX.length) : "";
 
@@ -63,7 +64,10 @@ const App = () => {
 
   const [active, setActive] = useState(GLOBAL_KEY);
   const [rooms, setRooms] = useState<string[]>([]);
-  const [conversations, setConversations] = useState<Record<string, Message[]>>({
+
+  const [conversations, setConversations] = useState<
+    Record<string, Message[]>
+  >({
     [GLOBAL_KEY]: [],
     [PRIVATE_KEY]: [],
   });
@@ -71,6 +75,7 @@ const App = () => {
   const [unread, setUnread] = useState<Record<string, number>>({});
   const [draft, setDraft] = useState("");
   const [roomDraft, setRoomDraft] = useState("");
+
   const [displayName, setDisplayName] = useState(() =>
     readStorage("pulse-display-name", "You"),
   );
@@ -81,27 +86,40 @@ const App = () => {
   } | null>(null);
 
   const [copiedId, setCopiedId] = useState(false);
+
   const [callStatus, setCallStatus] = useState<CallStatus>("idle");
   const [callStartedAt, setCallStartedAt] = useState<number | null>(null);
   const [callDuration, setCallDuration] = useState(0);
+  const [callType, setCallType] = useState<CallType>("audio");
+
+  const [isVideoEnabled, setIsVideoEnabled] = useState(true);
+  const [isAudioEnabled, setIsAudioEnabled] = useState(true);
+
   const [isTyping, setIsTyping] = useState(false);
+
   const typingTimeoutRef = useRef<number | undefined>(undefined);
+  const copyResetRef = useRef<number | undefined>(undefined);
 
   const activeRef = useRef(active);
   const callStatusRef = useRef<CallStatus>("idle");
 
   const pendingGlobal = useRef<string[]>([]);
   const pendingRooms = useRef<Record<string, string[]>>({});
+
   const messagesRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
-  const copyResetRef = useRef<number | undefined>(undefined);
 
   // WebRTC refs
   const localStreamRef = useRef<MediaStream | null>(null);
   const peerConnectionRef = useRef<RTCPeerConnection | null>(null);
-  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  const remoteAudioRef = useRef<HTMLAudioElement>(null);
+  const localVideoRef = useRef<HTMLVideoElement>(null);
+  const remoteVideoRef = useRef<HTMLVideoElement>(null);
+
   const incomingOfferRef = useRef<RTCSessionDescriptionInit | null>(null);
   const remoteUserCodeRef = useRef("");
+
   const pendingIceCandidatesRef = useRef<PendingIceCandidate[]>([]);
 
   const messages = useMemo(
@@ -129,26 +147,30 @@ const App = () => {
     setCallStatus(next);
   }, []);
 
-  const appendMessage = useCallback((key: string, message: IncomingMessage) => {
-    const item: Message = {
-      ...message,
-      id: crypto.randomUUID(),
-      time: Date.now(),
-    };
+  const appendMessage = useCallback(
+    (key: string, message: IncomingMessage) => {
+      const item: Message = {
+        ...message,
+        id: crypto.randomUUID(),
+        time: Date.now(),
+      };
 
-    setConversations((previous) => ({
-      ...previous,
-      [key]: [...(previous[key] ?? []), item],
-    }));
-
-    if (activeRef.current !== key) {
-      setUnread((previous) => ({
+      setConversations((previous) => ({
         ...previous,
-        [key]: (previous[key] ?? 0) + 1,
+        [key]: [...(previous[key] ?? []), item],
       }));
-    }
-  }, []);
 
+      if (activeRef.current !== key) {
+        setUnread((previous) => ({
+          ...previous,
+          [key]: (previous[key] ?? 0) + 1,
+        }));
+      }
+    },
+    [],
+  );
+
+  // Apply ICE candidates received before remote description was ready.
   const addPendingIceCandidates = useCallback(
     async (peerConnection: RTCPeerConnection) => {
       const remoteCode = remoteUserCodeRef.current;
@@ -173,7 +195,7 @@ const App = () => {
     [],
   );
 
-  // Clean up microphone, audio, and peer connection.
+  // Close the current call and release camera/microphone.
   const cleanupCall = useCallback(
     (notifyPeer = false) => {
       const remoteCode = remoteUserCodeRef.current;
@@ -191,6 +213,7 @@ const App = () => {
         peerConnectionRef.current.ontrack = null;
         peerConnectionRef.current.onicecandidate = null;
         peerConnectionRef.current.onconnectionstatechange = null;
+
         peerConnectionRef.current.close();
         peerConnectionRef.current = null;
       }
@@ -200,6 +223,14 @@ const App = () => {
         remoteAudioRef.current.srcObject = null;
       }
 
+      if (localVideoRef.current) {
+        localVideoRef.current.srcObject = null;
+      }
+
+      if (remoteVideoRef.current) {
+        remoteVideoRef.current.srcObject = null;
+      }
+
       incomingOfferRef.current = null;
       pendingIceCandidatesRef.current = [];
       remoteUserCodeRef.current = "";
@@ -207,27 +238,45 @@ const App = () => {
       setCallStartedAt(null);
       setCallDuration(0);
       setCallState("idle");
+      setCallType("audio");
+      setIsVideoEnabled(true);
+      setIsAudioEnabled(true);
     },
     [setCallState],
   );
 
+  // Create a WebRTC peer connection.
   const createPeerConnection = () => {
     const peerConnection = new RTCPeerConnection({
       iceServers: [
-        { urls: "stun:stun.l.google.com:19302" },
+        {
+          urls: "stun:stun.l.google.com:19302",
+        },
       ],
     });
 
     peerConnectionRef.current = peerConnection;
 
     peerConnection.ontrack = (event) => {
-      console.log("Remote audio track received");
+      console.log("Remote track received:", event.track.kind);
+
+      const remoteStream = event.streams[0];
+
+      if (!remoteStream) return;
 
       if (remoteAudioRef.current) {
-        remoteAudioRef.current.srcObject = event.streams[0];
+        remoteAudioRef.current.srcObject = remoteStream;
 
         remoteAudioRef.current.play().catch((error) => {
           console.error("Remote audio playback failed:", error);
+        });
+      }
+
+      if (remoteVideoRef.current && event.track.kind === "video") {
+        remoteVideoRef.current.srcObject = remoteStream;
+
+        remoteVideoRef.current.play().catch((error) => {
+          console.error("Remote video playback failed:", error);
         });
       }
     };
@@ -236,8 +285,10 @@ const App = () => {
       console.log("WebRTC connection:", peerConnection.connectionState);
 
       if (peerConnection.connectionState === "connected") {
-        setCallStartedAt(Date.now());
-        setCallState("connected");
+        if (callStatusRef.current !== "connected") {
+          setCallStartedAt(Date.now());
+          setCallState("connected");
+        }
       }
 
       if (
@@ -262,8 +313,8 @@ const App = () => {
     return peerConnection;
   };
 
-  // Start an outgoing call.
-  const handleCall = async () => {
+  // Start an outgoing audio or video call.
+  const startCall = async (type: CallType) => {
     const target = targetUserCode.trim();
 
     if (!/^\d{4}$/.test(target)) {
@@ -284,15 +335,28 @@ const App = () => {
     if (callStatusRef.current !== "idle") return;
 
     setCallState("outgoing");
+    setCallType(type);
+
     remoteUserCodeRef.current = target;
     pendingIceCandidatesRef.current = [];
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: true,
+        video:
+          type === "video"
+            ? {
+                width: { ideal: 1280 },
+                height: { ideal: 720 },
+              }
+            : false,
       });
 
       localStreamRef.current = stream;
+
+      if (type === "video" && localVideoRef.current) {
+        localVideoRef.current.srcObject = stream;
+      }
 
       const peerConnection = createPeerConnection();
 
@@ -301,20 +365,32 @@ const App = () => {
       });
 
       const offer = await peerConnection.createOffer();
+
       await peerConnection.setLocalDescription(offer);
 
       socket.emit("webrtc_offer", {
         targetUserCode: target,
         offer: peerConnection.localDescription,
+        callType: type,
       });
 
-      console.log("WebRTC offer sent to:", target);
+      console.log(`${type} call offer sent to:`, target);
     } catch (error) {
       console.error("Error starting call:", error);
+
       cleanupCall(false);
-      alert("Unable to start the call. Check microphone permission.");
+
+      alert(
+        type === "video"
+          ? "Unable to start video call. Check camera and microphone permissions."
+          : "Unable to start audio call. Check microphone permission.",
+      );
     }
   };
+
+  const handleCall = () => startCall("audio");
+
+  const handleVideoCall = () => startCall("video");
 
   // Accept an incoming call.
   const handleAcceptCall = async () => {
@@ -326,15 +402,28 @@ const App = () => {
         throw new Error("Incoming call information is missing");
       }
 
+      const isVideoCall = callType === "video";
+
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: true,
+        video: isVideoCall
+          ? {
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+            }
+          : false,
       });
 
       localStreamRef.current = stream;
 
+      if (isVideoCall && localVideoRef.current) {
+        localVideoRef.current.srcObject = stream;
+      }
+
       const peerConnection = createPeerConnection();
 
       await peerConnection.setRemoteDescription(offer);
+
       await addPendingIceCandidates(peerConnection);
 
       stream.getTracks().forEach((track) => {
@@ -342,6 +431,7 @@ const App = () => {
       });
 
       const answer = await peerConnection.createAnswer();
+
       await peerConnection.setLocalDescription(answer);
 
       socket.emit("webrtc_answer", {
@@ -352,9 +442,33 @@ const App = () => {
       console.log("WebRTC answer sent to:", target);
     } catch (error) {
       console.error("Error accepting call:", error);
+
       cleanupCall(true);
-      alert("Unable to accept the call. Check microphone permission.");
+
+      alert(
+        "Unable to accept the call. Check camera and microphone permissions.",
+      );
     }
+  };
+
+  // Toggle local camera track.
+  const toggleVideo = () => {
+    const videoTrack = localStreamRef.current?.getVideoTracks()[0];
+
+    if (!videoTrack) return;
+
+    videoTrack.enabled = !videoTrack.enabled;
+    setIsVideoEnabled(videoTrack.enabled);
+  };
+
+  // Toggle local microphone track.
+  const toggleAudio = () => {
+    const audioTrack = localStreamRef.current?.getAudioTracks()[0];
+
+    if (!audioTrack) return;
+
+    audioTrack.enabled = !audioTrack.enabled;
+    setIsAudioEnabled(audioTrack.enabled);
   };
 
   useEffect(() => {
@@ -379,8 +493,10 @@ const App = () => {
     const onDisconnect = () => {
       setStatus("disconnected");
       setCopiedId(false);
+
       pendingGlobal.current = [];
       pendingRooms.current = {};
+
       cleanupCall(false);
     };
 
@@ -391,12 +507,13 @@ const App = () => {
 
     const onUserCodeAssigned = (data: { userCode: string }) => {
       console.log("Assigned user code:", data.userCode);
+
       setUserCode(data.userCode);
-      
+
       try {
         localStorage.setItem("pulse-user-code", data.userCode);
       } catch {
-        // Storage is optional
+        // Storage is optional.
       }
     };
 
@@ -409,6 +526,7 @@ const App = () => {
 
     const onGlobalMessage = (data: { message: string }) => {
       const mine = pendingGlobal.current[0] === data.message;
+
       if (mine) pendingGlobal.current.shift();
 
       appendMessage(GLOBAL_KEY, {
@@ -421,7 +539,9 @@ const App = () => {
       setRooms((previous) =>
         previous.includes(data.room) ? previous : [...previous, data.room],
       );
+
       setActive(roomKey(data.room));
+
       setUnread((previous) => ({
         ...previous,
         [roomKey(data.room)]: 0,
@@ -430,6 +550,7 @@ const App = () => {
 
     const onLeftRoom = (data: { room: string }) => {
       setRooms((previous) => previous.filter((room) => room !== data.room));
+
       delete pendingRooms.current[data.room];
 
       setActive((previous) =>
@@ -439,7 +560,9 @@ const App = () => {
 
     const onRoomMessage = (data: { room: string; message: string }) => {
       const queue = pendingRooms.current[data.room] ?? [];
+
       const mine = queue[0] === data.message;
+
       if (mine) queue.shift();
 
       appendMessage(roomKey(data.room), {
@@ -451,6 +574,7 @@ const App = () => {
     const handleWebRTCOffer = (data: {
       callerUserCode: string;
       offer: RTCSessionDescriptionInit;
+      callType?: CallType;
     }) => {
       console.log("Incoming call from:", data.callerUserCode);
 
@@ -463,6 +587,7 @@ const App = () => {
       remoteUserCodeRef.current = data.callerUserCode;
 
       setTargetUserCode(data.callerUserCode);
+      setCallType(data.callType || "audio");
       setCallState("incoming");
     };
 
@@ -473,11 +598,14 @@ const App = () => {
       if (data.receiverUserCode !== remoteUserCodeRef.current) return;
 
       const peerConnection = peerConnectionRef.current;
+
       if (!peerConnection) return;
 
       try {
         await peerConnection.setRemoteDescription(data.answer);
+
         await addPendingIceCandidates(peerConnection);
+
         console.log("WebRTC answer applied");
       } catch (error) {
         console.error("Failed to apply answer:", error);
@@ -496,6 +624,7 @@ const App = () => {
             candidate: data.candidate,
           });
         }
+
         return;
       }
 
@@ -506,6 +635,7 @@ const App = () => {
           senderUserCode: data.senderUserCode,
           candidate: data.candidate,
         });
+
         return;
       }
 
@@ -518,6 +648,7 @@ const App = () => {
 
     const handleRemoteHangup = (data: { callerUserCode: string }) => {
       if (data.callerUserCode !== remoteUserCodeRef.current) return;
+
       cleanupCall(false);
     };
 
@@ -562,14 +693,9 @@ const App = () => {
 
       socket.disconnect();
     };
-  }, [
-    appendMessage,
-    addPendingIceCandidates,
-    cleanupCall,
-    setCallState,
-  ]);
+  }, [appendMessage, addPendingIceCandidates, cleanupCall, setCallState]);
 
-  // Check whether the recipient's 4-digit code is online.
+  // Check whether the recipient is online.
   useEffect(() => {
     const target = targetUserCode.trim();
 
@@ -580,14 +706,18 @@ const App = () => {
 
     let cancelled = false;
 
-    socket.emit("check_user_code", target, (response: { online: boolean }) => {
-      if (!cancelled) {
-        setTargetCheck({
-          id: target,
-          online: Boolean(response?.online),
-        });
-      }
-    });
+    socket.emit(
+      "check_user_code",
+      target,
+      (response: { online: boolean }) => {
+        if (!cancelled) {
+          setTargetCheck({
+            id: target,
+            online: Boolean(response?.online),
+          });
+        }
+      },
+    );
 
     return () => {
       cancelled = true;
@@ -603,17 +733,18 @@ const App = () => {
     };
 
     updateDuration();
+
     const interval = window.setInterval(updateDuration, 1000);
 
     return () => window.clearInterval(interval);
   }, [callStatus, callStartedAt]);
 
-  // Play a ringtone while an incoming call is waiting.
+  // Incoming call ringtone.
   useEffect(() => {
     if (callStatus !== "incoming") return;
 
-    // Try to load custom ringtone first, fallback to synthetic
-    const audio = new Audio('/ringtone.mp3');
+    const audio = new Audio("/ringtone.mp3");
+
     let audioContext: AudioContext | null = null;
     let interval: number | undefined;
     let usingSyntheticRingtone = false;
@@ -621,89 +752,65 @@ const App = () => {
     const playPhoneRing = () => {
       if (!audioContext || audioContext.state !== "running") return;
 
-      // Create a more realistic phone ring with two tones
       const time = audioContext.currentTime;
 
-      // First tone (higher pitch)
-      const osc1 = audioContext.createOscillator();
-      const gain1 = audioContext.createGain();
-      osc1.type = "sine";
-      osc1.frequency.value = 480; // Hz
-      gain1.gain.setValueAtTime(0, time);
-      gain1.gain.linearRampToValueAtTime(0.15, time + 0.05);
-      gain1.gain.linearRampToValueAtTime(0, time + 0.4);
-      osc1.connect(gain1);
-      gain1.connect(audioContext.destination);
-      osc1.start(time);
-      osc1.stop(time + 0.4);
+      const playTone = (frequency: number, startOffset: number) => {
+        const oscillator = audioContext!.createOscillator();
+        const gain = audioContext!.createGain();
 
-      // Second tone (lower pitch)
-      const osc2 = audioContext.createOscillator();
-      const gain2 = audioContext.createGain();
-      osc2.type = "sine";
-      osc2.frequency.value = 440; // Hz
-      gain2.gain.setValueAtTime(0, time);
-      gain2.gain.linearRampToValueAtTime(0.15, time + 0.05);
-      gain2.gain.linearRampToValueAtTime(0, time + 0.4);
-      osc2.connect(gain2);
-      gain2.connect(audioContext.destination);
-      osc2.start(time);
-      osc2.stop(time + 0.4);
+        oscillator.type = "sine";
+        oscillator.frequency.value = frequency;
 
-      // Repeat the dual tone after a short pause
-      const osc3 = audioContext.createOscillator();
-      const gain3 = audioContext.createGain();
-      osc3.type = "sine";
-      osc3.frequency.value = 480;
-      gain3.gain.setValueAtTime(0, time + 0.5);
-      gain3.gain.linearRampToValueAtTime(0.15, time + 0.55);
-      gain3.gain.linearRampToValueAtTime(0, time + 0.9);
-      osc3.connect(gain3);
-      gain3.connect(audioContext.destination);
-      osc3.start(time + 0.5);
-      osc3.stop(time + 0.9);
+        gain.gain.setValueAtTime(0, time + startOffset);
+        gain.gain.linearRampToValueAtTime(
+          0.15,
+          time + startOffset + 0.05,
+        );
+        gain.gain.linearRampToValueAtTime(
+          0,
+          time + startOffset + 0.4,
+        );
 
-      const osc4 = audioContext.createOscillator();
-      const gain4 = audioContext.createGain();
-      osc4.type = "sine";
-      osc4.frequency.value = 440;
-      gain4.gain.setValueAtTime(0, time + 0.5);
-      gain4.gain.linearRampToValueAtTime(0.15, time + 0.55);
-      gain4.gain.linearRampToValueAtTime(0, time + 0.9);
-      osc4.connect(gain4);
-      gain4.connect(audioContext.destination);
-      osc4.start(time + 0.5);
-      osc4.stop(time + 0.9);
+        oscillator.connect(gain);
+        gain.connect(audioContext!.destination);
+
+        oscillator.start(time + startOffset);
+        oscillator.stop(time + startOffset + 0.4);
+      };
+
+      playTone(480, 0);
+      playTone(440, 0);
+      playTone(480, 0.5);
+      playTone(440, 0.5);
     };
 
     const startSyntheticRingtone = () => {
       usingSyntheticRingtone = true;
+
       try {
         audioContext = new AudioContext();
+
         audioContext.resume().then(() => {
           playPhoneRing();
-          interval = window.setInterval(playPhoneRing, 2000); // Ring every 2 seconds
+          interval = window.setInterval(playPhoneRing, 2000);
         });
       } catch (error) {
         console.error("Unable to start synthetic ringtone:", error);
       }
     };
 
-    // Try to play the audio file first
     audio.loop = true;
     audio.volume = 0.6;
-    
+
     audio.play().catch(() => {
-      // If audio file doesn't exist or fails, use synthetic ringtone
-      console.log("Custom ringtone not found, using synthetic ringtone");
+      console.log("Custom ringtone unavailable, using synthetic ringtone");
       startSyntheticRingtone();
     });
 
     return () => {
-      // Cleanup
       audio.pause();
       audio.currentTime = 0;
-      
+
       if (usingSyntheticRingtone) {
         if (interval) window.clearInterval(interval);
         audioContext?.close();
@@ -713,11 +820,15 @@ const App = () => {
 
   useEffect(() => {
     const element = messagesRef.current;
-    if (element) element.scrollTop = element.scrollHeight;
+
+    if (element) {
+      element.scrollTop = element.scrollHeight;
+    }
   }, [active, messages]);
 
   useEffect(() => {
     const element = composerRef.current;
+
     if (!element) return;
 
     element.style.height = "auto";
@@ -731,6 +842,7 @@ const App = () => {
   useEffect(
     () => () => {
       window.clearTimeout(copyResetRef.current);
+      window.clearTimeout(typingTimeoutRef.current);
       cleanupCall(false);
     },
     [cleanupCall],
@@ -738,12 +850,18 @@ const App = () => {
 
   const selectConversation = (key: string) => {
     setActive(key);
-    setUnread((previous) => ({ ...previous, [key]: 0 }));
+
+    setUnread((previous) => ({
+      ...previous,
+      [key]: 0,
+    }));
   };
 
   const connectToUser = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+
     if (!/^\d{4}$/.test(targetUserCode.trim())) return;
+
     selectConversation(PRIVATE_KEY);
   };
 
@@ -751,6 +869,7 @@ const App = () => {
     event.preventDefault();
 
     const room = roomDraft.trim().replace(/^#/, "").trim();
+
     if (!room) return;
 
     if (rooms.includes(room)) {
@@ -763,11 +882,14 @@ const App = () => {
   };
 
   const leaveRoom = () => {
-    if (activeRoom) socket.emit("leave_room", activeRoom);
+    if (activeRoom) {
+      socket.emit("leave_room", activeRoom);
+    }
   };
 
   const sendDraft = () => {
     const body = draft.trim();
+
     if (!body || !socket.connected) return;
 
     if (isPrivate) {
@@ -789,6 +911,7 @@ const App = () => {
       socket.emit("send_message", body);
     } else {
       const queue = pendingRooms.current[activeRoom] ?? [];
+
       queue.push(body);
       pendingRooms.current[activeRoom] = queue;
 
@@ -811,12 +934,12 @@ const App = () => {
   const onDraftChange = (value: string) => {
     setDraft(value);
 
-    // Simple typing indicator
     if (value.length > 0 && !isTyping) {
       setIsTyping(true);
     }
 
     window.clearTimeout(typingTimeoutRef.current);
+
     typingTimeoutRef.current = window.setTimeout(() => {
       setIsTyping(false);
     }, 1000);
@@ -890,6 +1013,7 @@ const App = () => {
           <span className="brand__mark">
             <BubbleIcon size={22} />
           </span>
+
           <span>
             <strong className="brand__name">Pulse</strong>
             <small className="brand__caption">Socket.IO chat</small>
@@ -903,9 +1027,14 @@ const App = () => {
             onClick={() => {
               if (status !== "connected") socket.connect();
             }}
-            title={status === "connected" ? "Connected to server" : "Reconnect"}
+            title={
+              status === "connected"
+                ? "Connected to server"
+                : "Reconnect"
+            }
           >
             <span className="connection__dot" />
+
             <span>
               {status === "connected"
                 ? "Connected"
@@ -917,7 +1046,10 @@ const App = () => {
         </div>
 
         <div className="user-code-panel">
-          <label htmlFor="my-user-code">Your code (auto-assigned)</label>
+          <label htmlFor="my-user-code">
+            Your code (auto-assigned)
+          </label>
+
           <div className="user-code-display">
             <input
               id="my-user-code"
@@ -926,6 +1058,7 @@ const App = () => {
               readOnly
               disabled={status !== "connected"}
             />
+
             {status === "connected" && userCode.length === 4 && (
               <button
                 type="button"
@@ -933,8 +1066,11 @@ const App = () => {
                 onClick={async () => {
                   try {
                     await navigator.clipboard.writeText(userCode);
+
                     setCopiedId(true);
+
                     window.clearTimeout(copyResetRef.current);
+
                     copyResetRef.current = window.setTimeout(
                       () => setCopiedId(false),
                       1600,
@@ -945,16 +1081,22 @@ const App = () => {
                 }}
                 title="Copy your code"
               >
-                {copiedId ? <CheckIcon size={16} /> : <CopyIcon size={16} />}
+                {copiedId ? (
+                  <CheckIcon size={16} />
+                ) : (
+                  <CopyIcon size={16} />
+                )}
               </button>
             )}
           </div>
+
           <small>Share this code so others can reach you</small>
         </div>
 
         {!isPrivate && (
           <div className="connect-section">
             <label>Connect to someone</label>
+
             <form className="target-form" onSubmit={connectToUser}>
               <input
                 value={targetUserCode}
@@ -968,7 +1110,11 @@ const App = () => {
                 maxLength={4}
                 inputMode="numeric"
               />
-              <button type="submit" disabled={!/^\d{4}$/.test(targetUserCode)}>
+
+              <button
+                type="submit"
+                disabled={!/^\d{4}$/.test(targetUserCode)}
+              >
                 <SendIcon size={16} />
               </button>
             </form>
@@ -993,10 +1139,12 @@ const App = () => {
             <span className="nav-item__icon">
               <GlobeIcon size={18} />
             </span>
+
             <span className="nav-item__text">
               <strong>Global chat</strong>
               <small>Everyone online</small>
             </span>
+
             {!!unread[GLOBAL_KEY] && (
               <span className="badge">{unread[GLOBAL_KEY]}</span>
             )}
@@ -1010,10 +1158,12 @@ const App = () => {
             <span className="nav-item__icon">
               <LockIcon size={18} />
             </span>
+
             <span className="nav-item__text">
               <strong>Private chat</strong>
               <small>Direct messages</small>
             </span>
+
             {!!unread[PRIVATE_KEY] && (
               <span className="badge">{unread[PRIVATE_KEY]}</span>
             )}
@@ -1022,7 +1172,9 @@ const App = () => {
           <p className="nav__label">Rooms</p>
 
           {rooms.length === 0 ? (
-            <p className="rooms-empty">No rooms yet — create one below.</p>
+            <p className="rooms-empty">
+              No rooms yet — create one below.
+            </p>
           ) : (
             rooms.map((room) => (
               <button
@@ -1036,12 +1188,16 @@ const App = () => {
                 <span className="nav-item__icon">
                   <HashIcon size={18} />
                 </span>
+
                 <span className="nav-item__text">
                   <strong>{room}</strong>
                   <small>Room chat</small>
                 </span>
+
                 {!!unread[roomKey(room)] && (
-                  <span className="badge">{unread[roomKey(room)]}</span>
+                  <span className="badge">
+                    {unread[roomKey(room)]}
+                  </span>
                 )}
               </button>
             ))
@@ -1055,7 +1211,12 @@ const App = () => {
               aria-label="Room name"
               maxLength={40}
             />
-            <button type="submit" aria-label="Join room" title="Join room">
+
+            <button
+              type="submit"
+              aria-label="Join room"
+              title="Join room"
+            >
               <PlusIcon size={18} />
             </button>
           </form>
@@ -1064,8 +1225,10 @@ const App = () => {
         <div className="sidebar__footer">
           <label className="profile">
             <span className="avatar avatar--you">{avatarLetter}</span>
+
             <span className="profile__copy">
               <span>Displayed as</span>
+
               <input
                 value={displayName}
                 onChange={(event) => setDisplayName(event.target.value)}
@@ -1089,6 +1252,7 @@ const App = () => {
                 <HashIcon size={22} />
               )}
             </span>
+
             <div>
               <h1 className="chat__title">{title}</h1>
               <p className="chat__subtitle">{subtitle}</p>
@@ -1109,9 +1273,8 @@ const App = () => {
                 maxLength={4}
                 inputMode="numeric"
               />
-              <span
-                className={`target-status target-status--${targetStatus}`}
-              >
+
+              <span className={`target-status target-status--${targetStatus}`}>
                 <span className="target-status__dot" />
                 {targetStatusText}
               </span>
@@ -1119,23 +1282,41 @@ const App = () => {
           )}
 
           {isPrivate && callStatus === "idle" && (
-            <button
-              type="button"
-              className="call-button"
-              disabled={
-                !/^\d{4}$/.test(targetUserCode) ||
-                targetStatus !== "online" ||
-                status !== "connected"
-              }
-              onClick={handleCall}
-            >
-              <span>☎</span> Audio Call
-            </button>
+            <div className="call-actions">
+              <button
+                type="button"
+                className="call-button"
+                disabled={
+                  !/^\d{4}$/.test(targetUserCode) ||
+                  targetStatus !== "online" ||
+                  status !== "connected"
+                }
+                onClick={handleCall}
+              >
+                Audio Call
+              </button>
+
+              <button
+                type="button"
+                className="call-button call-button--video"
+                disabled={
+                  !/^\d{4}$/.test(targetUserCode) ||
+                  targetStatus !== "online" ||
+                  status !== "connected"
+                }
+                onClick={handleVideoCall}
+              >
+                Video Call
+              </button>
+            </div>
           )}
 
           {isPrivate && callStatus === "outgoing" && (
             <div className="call-actions">
-              <span className="call-status">Calling {targetUserCode}…</span>
+              <span className="call-status">
+                Calling {targetUserCode}…
+              </span>
+
               <button
                 type="button"
                 className="call-button call-button--cancel"
@@ -1149,8 +1330,9 @@ const App = () => {
           {isPrivate && callStatus === "incoming" && (
             <div className="call-actions">
               <span className="call-status">
-                Incoming call · {remoteUserCodeRef.current}
+                Incoming {callType} call · {remoteUserCodeRef.current}
               </span>
+
               <button
                 type="button"
                 className="call-button"
@@ -1158,6 +1340,7 @@ const App = () => {
               >
                 Accept
               </button>
+
               <button
                 type="button"
                 className="call-button call-button--cancel"
@@ -1174,6 +1357,7 @@ const App = () => {
                 <span className="call-status__dot" />
                 In call · {formatDuration(callDuration)}
               </span>
+
               <button
                 type="button"
                 className="call-button call-button--cancel"
@@ -1200,14 +1384,14 @@ const App = () => {
         {isPrivate && callStatus !== "idle" && (
           <section className={`call-panel call-panel--${callStatus}`}>
             <div className="call-panel__avatar">
-              {callStatus === "incoming" ? "☎" : "♪"}
+              {callType === "video" ? "📹" : "☎"}
             </div>
 
             <p className="call-panel__eyebrow">
               {callStatus === "incoming"
-                ? "Incoming audio call"
+                ? `Incoming ${callType} call`
                 : callStatus === "outgoing"
-                  ? "Calling"
+                  ? `Calling · ${callType}`
                   : "You're connected"}
             </p>
 
@@ -1215,13 +1399,48 @@ const App = () => {
               User {remoteUserCodeRef.current || targetUserCode}
             </h2>
 
-            <p className="call-panel__detail">
-              {callStatus === "incoming"
-                ? "Someone is trying to reach you"
-                : callStatus === "outgoing"
-                  ? "Waiting for them to answer…"
-                  : formatDuration(callDuration)}
-            </p>
+            {callType === "video" && (
+              <div className="video-call-grid">
+                <div className="video-call-grid__remote">
+                  <video
+                    ref={remoteVideoRef}
+                    autoPlay
+                    playsInline
+                  />
+
+                  <span>Remote camera</span>
+                </div>
+
+                <div className="video-call-grid__local">
+                  <video
+                    ref={localVideoRef}
+                    autoPlay
+                    muted
+                    playsInline
+                  />
+
+                  <span>You</span>
+                </div>
+              </div>
+            )}
+
+            {callStatus === "outgoing" && (
+              <p className="call-panel__detail">
+                Waiting for them to answer…
+              </p>
+            )}
+
+            {callStatus === "incoming" && (
+              <p className="call-panel__detail">
+                Someone is trying to reach you
+              </p>
+            )}
+
+            {callStatus === "connected" && (
+              <div className="call-panel__timer">
+                {formatDuration(callDuration)}
+              </div>
+            )}
 
             {callStatus === "incoming" && (
               <div className="call-panel__actions">
@@ -1232,6 +1451,7 @@ const App = () => {
                 >
                   Accept call
                 </button>
+
                 <button
                   type="button"
                   className="call-panel__button call-panel__button--reject"
@@ -1253,10 +1473,25 @@ const App = () => {
             )}
 
             {callStatus === "connected" && (
-              <>
-                <div className="call-panel__timer">
-                  {formatDuration(callDuration)}
-                </div>
+              <div className="call-panel__actions">
+                <button
+                  type="button"
+                  className="call-panel__button"
+                  onClick={toggleAudio}
+                >
+                  {isAudioEnabled ? "Mute mic" : "Unmute mic"}
+                </button>
+
+                {callType === "video" && (
+                  <button
+                    type="button"
+                    className="call-panel__button"
+                    onClick={toggleVideo}
+                  >
+                    {isVideoEnabled ? "Turn camera off" : "Turn camera on"}
+                  </button>
+                )}
+
                 <button
                   type="button"
                   className="call-panel__button call-panel__button--reject"
@@ -1264,7 +1499,7 @@ const App = () => {
                 >
                   End call
                 </button>
-              </>
+              </div>
             )}
           </section>
         )}
@@ -1275,6 +1510,7 @@ const App = () => {
               <span className="empty-state__icon">
                 <BubbleIcon size={30} />
               </span>
+
               <h2>{emptyState.heading}</h2>
               <p>{emptyState.detail}</p>
             </div>
@@ -1288,7 +1524,9 @@ const App = () => {
               >
                 <span
                   className={`message__avatar ${
-                    message.author === "you" ? "message__avatar--you" : ""
+                    message.author === "you"
+                      ? "message__avatar--you"
+                      : ""
                   }`}
                 >
                   {message.author === "you" ? avatarLetter : "G"}
@@ -1299,9 +1537,13 @@ const App = () => {
                     <strong>
                       {message.author === "you" ? displayName : "Guest"}
                     </strong>
+
                     <time>{timeFormatter.format(message.time)}</time>
                   </div>
-                  <div className="message__bubble">{message.body}</div>
+
+                  <div className="message__bubble">
+                    {message.body}
+                  </div>
                 </div>
               </div>
             ))

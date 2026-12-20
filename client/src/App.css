@@ -1259,3 +1259,87 @@
     box-shadow: 0 0 0 24px rgba(99, 102, 241, 0), 0 8px 24px rgba(79, 70, 229, 0.2);
   }
 }
+
+
+.call-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.call-button--video {
+  background: #2563eb;
+}
+
+.video-call-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  width: 100%;
+  max-width: 760px;
+  margin: 16px auto;
+}
+
+.video-call-grid__remote,
+.video-call-grid__local {
+  position: relative;
+  overflow: hidden;
+  min-width: 0;
+  aspect-ratio: 16 / 9;
+  border-radius: 14px;
+  background: #111827;
+}
+
+.video-call-grid video {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
+
+.video-call-grid__remote span,
+.video-call-grid__local span {
+  position: absolute;
+  bottom: 10px;
+  left: 10px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.6);
+  color: white;
+  font-size: 12px;
+}
+
+.call-panel__actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 15px;
+}
+
+.call-panel__button {
+  min-width: 110px;
+  padding: 12px 18px;
+  border: 0;
+  border-radius: 999px;
+  color: white;
+  background: #475569;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.call-panel__button--accept {
+  background: #16a34a;
+}
+
+.call-panel__button--reject {
+  background: #dc2626;
+}
+
+@media (max-width: 600px) {
+  .video-call-grid {
+    grid-template-columns: 1fr;
+  }
+}

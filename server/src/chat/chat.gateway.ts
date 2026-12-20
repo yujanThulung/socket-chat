@@ -1,3 +1,4 @@
+
 import {
   ConnectedSocket,
   MessageBody,
@@ -10,6 +11,8 @@ import {
 
 import { Server, Socket } from 'socket.io';
 
+type CallType = 'audio' | 'video';
+
 @WebSocketGateway({
   cors: {
     origin: '*',
@@ -20,30 +23,28 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @WebSocketServer()
   server!: Server;
 
-  // Track assigned user codes
   private assignedCodes = new Set<string>();
   private nextCode = 1001;
 
   // Connection events
   handleConnection(client: Socket) {
     console.log('Client connected:', client.id);
-    
-    // Auto-assign a unique 4-digit code
+
     const userCode = this.assignUniqueCode();
+
     client.data.userCode = userCode;
     client.join(`user:${userCode}`);
-    
-    console.log(`Auto-assigned code ${userCode} to ${client.id}`);
-    
-    // Send the assigned code to the client
+
+    console.log(`Assigned code ${userCode} to ${client.id}`);
+
     client.emit('user_code_assigned', { userCode });
   }
 
   handleDisconnect(client: Socket) {
     console.log('Client disconnected:', client.id);
-    
-    // Release the user code
+
     const userCode = client.data.userCode;
+
     if (userCode) {
       this.assignedCodes.delete(userCode);
       console.log(`Released code ${userCode}`);
@@ -52,34 +53,43 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
   // Assign a unique 4-digit code
   private assignUniqueCode(): string {
-    // Try sequential codes first
     while (this.nextCode <= 9999) {
-      const code = String(this.nextCode).padStart(4, '0');
-      this.nextCode++;
-      
+      const code = String(this.nextCode++);
+
       if (!this.assignedCodes.has(code)) {
         this.assignedCodes.add(code);
         return code;
       }
     }
-    
-    // If all sequential codes are taken, try random codes
+
     for (let attempt = 0; attempt < 1000; attempt++) {
-      const code = String(Math.floor(1000 + Math.random() * 9000));
-      
+      const code = String(
+        Math.floor(1000 + Math.random() * 9000),
+      );
+
       if (!this.assignedCodes.has(code)) {
         this.assignedCodes.add(code);
         return code;
       }
     }
-    
-    // Fallback: use timestamp-based code (should never happen)
-    const code = String(Date.now() % 10000).padStart(4, '0');
-    this.assignedCodes.add(code);
-    return code;
+
+    throw new Error('Unable to assign a unique user code');
   }
 
-  // Check whether a pasted Socket ID belongs to a connected client
+  // Check whether a user code is valid and online
+  private isUserOnline(userCode: string): boolean {
+    if (!/^\d{4}$/.test(userCode)) {
+      return false;
+    }
+
+    const room = this.server.sockets.adapter.rooms.get(
+      `user:${userCode}`,
+    );
+
+    return Boolean(room && room.size > 0);
+  }
+
+  // Check socket
   @SubscribeMessage('check_socket')
   checkSocket(@MessageBody() targetSocketId: string) {
     return {
@@ -89,37 +99,37 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     };
   }
 
-  // 1. Individual messaging (one specific client) - Legacy support
+  // Legacy private messaging by socket ID
   @SubscribeMessage('send_private_message_by_socket')
   handlePrivateMessage(
-    @MessageBody() data: { targetSocketId: string; message: string },
+    @MessageBody()
+    data: { targetSocketId: string; message: string },
     @ConnectedSocket() client: Socket,
   ) {
-    console.log(
-      `Private message from ${client.id} to ${data.targetSocketId}:`,
-      data.message,
+    const delivered = this.server.sockets.sockets.has(
+      data.targetSocketId,
     );
-    const delivered = this.server.sockets.sockets.has(data.targetSocketId);
 
-    this.server.to(data.targetSocketId).emit('private_message_received', {
-      senderSocketId: client.id,
-      message: data.message,
-    });
+    if (delivered) {
+      this.server.to(data.targetSocketId).emit(
+        'private_message_received',
+        {
+          senderSocketId: client.id,
+          message: data.message,
+        },
+      );
+    }
 
     return { delivered };
   }
 
-  // 2. Global messaging (all connected clients)
+  // Global messaging
   @SubscribeMessage('send_message')
   handleMessage(@MessageBody() message: string) {
-    console.log('Global message:', message);
-
-    this.server.emit('message_received', {
-      message,
-    });
+    this.server.emit('message_received', { message });
   }
 
-  // 3. Join a room
+  // Join room
   @SubscribeMessage('join_room')
   handleJoinRoom(
     @MessageBody() room: string,
@@ -127,15 +137,13 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   ) {
     client.join(room);
 
-    console.log(`${client.id} joined room: ${room}`);
-
     client.emit('joined_room', {
       room,
       message: `You joined ${room}`,
     });
   }
 
-  // 4. Leave a room
+  // Leave room
   @SubscribeMessage('leave_room')
   handleLeaveRoom(
     @MessageBody() room: string,
@@ -143,34 +151,32 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   ) {
     client.leave(room);
 
-    console.log(`${client.id} left room: ${room}`);
-
     client.emit('left_room', {
       room,
       message: `You left ${room}`,
     });
   }
 
-  // 5. Room messaging (all members of a specific room)
+  // Room messaging
   @SubscribeMessage('send_room_message')
-  handleRoomMessage(@MessageBody() data: { room: string; message: string }) {
-    console.log('Room message:', data);
-
+  handleRoomMessage(
+    @MessageBody() data: { room: string; message: string },
+  ) {
     this.server.to(data.room).emit('room_message_received', {
       room: data.room,
       message: data.message,
     });
   }
 
-  //Call 
+  // Legacy calling by socket ID
   @SubscribeMessage('call_user')
   handleCallUser(
-    @MessageBody() data: { targetSocketId: string; },
+    @MessageBody() data: { targetSocketId: string },
     @ConnectedSocket() client: Socket,
   ) {
     this.server.to(data.targetSocketId).emit('incoming_call', {
       callerSocketId: client.id,
-    })
+    });
   }
 
   @SubscribeMessage('accept_call')
@@ -180,7 +186,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   ) {
     this.server.to(data.callerSocketId).emit('call_accepted', {
       calleeSocketId: client.id,
-    })
+    });
   }
 
   @SubscribeMessage('reject_call')
@@ -193,25 +199,39 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     });
   }
 
-
+  // WebRTC offer
   @SubscribeMessage('webrtc_offer')
   handleWebRTCOffer(
     @MessageBody()
     data: {
       targetUserCode: string;
       offer: RTCSessionDescriptionInit;
+      callType?: CallType;
     },
     @ConnectedSocket() client: Socket,
   ) {
-    const callerUserCode = client.data.userCode || 'unknown';
-    console.log(`WebRTC offer from ${callerUserCode} to ${data.targetUserCode}`);
-    
+    const callerUserCode = client.data.userCode;
+
+    const delivered = this.isUserOnline(data.targetUserCode);
+
+    if (!delivered) {
+      return { delivered: false };
+    }
+
+    console.log(
+      `WebRTC ${data.callType ?? 'audio'} offer: ${callerUserCode} -> ${data.targetUserCode}`,
+    );
+
     this.server.to(`user:${data.targetUserCode}`).emit('webrtc_offer', {
-      callerUserCode: callerUserCode,
+      callerUserCode,
       offer: data.offer,
+      callType: data.callType ?? 'audio',
     });
+
+    return { delivered: true };
   }
 
+  // WebRTC answer
   @SubscribeMessage('webrtc_answer')
   handleWebRTCAnswer(
     @MessageBody()
@@ -221,17 +241,23 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     },
     @ConnectedSocket() client: Socket,
   ) {
-    const receiverUserCode = client.data.userCode || 'unknown';
-    console.log(`WebRTC answer from ${receiverUserCode} to ${data.targetUserCode}`);
+    const receiverUserCode = client.data.userCode;
+
+    const delivered = this.isUserOnline(data.targetUserCode);
+
+    if (!delivered) {
+      return { delivered: false };
+    }
 
     this.server.to(`user:${data.targetUserCode}`).emit('webrtc_answer', {
-      receiverUserCode: receiverUserCode,
+      receiverUserCode,
       answer: data.answer,
     });
 
     return { delivered: true };
   }
 
+  // ICE candidate
   @SubscribeMessage('ice_candidate')
   handleICECandidate(
     @MessageBody()
@@ -241,50 +267,73 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     },
     @ConnectedSocket() client: Socket,
   ) {
-    const senderUserCode = client.data.userCode || 'unknown';
-    
+    const senderUserCode = client.data.userCode;
+
+    const delivered = this.isUserOnline(data.targetUserCode);
+
+    if (!delivered) {
+      return { delivered: false };
+    }
+
     this.server.to(`user:${data.targetUserCode}`).emit('ice_candidate', {
-      senderUserCode: senderUserCode,
+      senderUserCode,
       candidate: data.candidate,
     });
+
+    return { delivered: true };
   }
 
+  // Hangup call
   @SubscribeMessage('hangup_call')
   handleHangupCall(
     @MessageBody() data: { targetUserCode: string },
     @ConnectedSocket() client: Socket,
   ) {
-    const callerUserCode = client.data.userCode || 'unknown';
-    
-    this.server.to(`user:${data.targetUserCode}`).emit('call_hangup', {
-      callerUserCode: callerUserCode,
-    });
-  }
+    const callerUserCode = client.data.userCode;
 
-  @SubscribeMessage('check_user_code')
-  handleCheckUserCode(@MessageBody() userCode: string) {
-    if (!/^\d{4}$/.test(userCode)) {
-      return { online: false };
+    const delivered = this.isUserOnline(data.targetUserCode);
+
+    if (!delivered) {
+      return { delivered: false };
     }
 
-    // Check if any socket is in the user room
-    const room = this.server.sockets.adapter.rooms.get(`user:${userCode}`);
-    return { online: Boolean(room && room.size > 0) };
+    this.server.to(`user:${data.targetUserCode}`).emit('call_hangup', {
+      callerUserCode,
+    });
+
+    return { delivered: true };
   }
 
+  // Check user code
+  @SubscribeMessage('check_user_code')
+  handleCheckUserCode(@MessageBody() userCode: string) {
+    return {
+      online: this.isUserOnline(userCode),
+    };
+  }
+
+  // Private messaging by user code
   @SubscribeMessage('send_private_message')
   handlePrivateMessageByUserCode(
-    @MessageBody() data: { targetUserCode: string; message: string },
+    @MessageBody()
+    data: { targetUserCode: string; message: string },
     @ConnectedSocket() client: Socket,
   ) {
-    console.log(
-      `Private message from ${client.id} to user ${data.targetUserCode}:`,
-      data.message,
-    );
+    const senderUserCode = client.data.userCode;
 
-    this.server.to(`user:${data.targetUserCode}`).emit('private_message_received', {
-      message: data.message,
-    });
+    const delivered = this.isUserOnline(data.targetUserCode);
+
+    if (!delivered) {
+      return { delivered: false };
+    }
+
+    this.server.to(`user:${data.targetUserCode}`).emit(
+      'private_message_received',
+      {
+        senderUserCode,
+        message: data.message,
+      },
+    );
 
     return { delivered: true };
   }
