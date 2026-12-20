@@ -28,6 +28,11 @@ interface Message {
 
 type IncomingMessage = Omit<Message, "id" | "time">;
 
+interface PendingIceCandidate {
+  senderSocketId: string;
+  candidate: RTCIceCandidateInit;
+}
+
 const GLOBAL_KEY = "global";
 const PRIVATE_KEY = "private";
 const ROOM_PREFIX = "room:";
@@ -54,12 +59,12 @@ const App = () => {
   const [socketId, setSocketId] = useState("");
   const [active, setActive] = useState(GLOBAL_KEY);
   const [rooms, setRooms] = useState<string[]>([]);
-  const [conversations, setConversations] = useState<Record<string, Message[]>>(
-    {
-      [GLOBAL_KEY]: [],
-      [PRIVATE_KEY]: [],
-    },
-  );
+  const [conversations, setConversations] = useState<
+    Record<string, Message[]>
+  >({
+    [GLOBAL_KEY]: [],
+    [PRIVATE_KEY]: [],
+  });
   const [unread, setUnread] = useState<Record<string, number>>({});
   const [draft, setDraft] = useState("");
   const [roomDraft, setRoomDraft] = useState("");
@@ -78,10 +83,14 @@ const App = () => {
   const messagesRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const copyResetRef = useRef<number | undefined>(undefined);
-  const localStreamRef = useRef<MediaStream | null>(null);
 
+  // WebRTC refs
+  const localStreamRef = useRef<MediaStream | null>(null);
   const peerConnectionRef = useRef<RTCPeerConnection | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
+  const incomingOfferRef = useRef<RTCSessionDescriptionInit | null>(null);
+  const remoteSocketIdRef = useRef("");
+  const pendingIceCandidatesRef = useRef<PendingIceCandidate[]>([]);
 
   const messages = useMemo(
     () => conversations[active] ?? [],
@@ -94,6 +103,7 @@ const App = () => {
   const avatarLetter = displayName.trim().charAt(0).toUpperCase() || "Y";
 
   const trimmedTarget = targetSocketId.trim();
+
   const targetStatus: TargetStatus =
     !trimmedTarget || status !== "connected"
       ? "idle"
@@ -103,30 +113,227 @@ const App = () => {
           : "offline"
         : "checking";
 
+  const appendMessage = useCallback(
+    (key: string, message: IncomingMessage) => {
+      const item: Message = {
+        ...message,
+        id: crypto.randomUUID(),
+        time: Date.now(),
+      };
+
+      setConversations((previous) => ({
+        ...previous,
+        [key]: [...(previous[key] ?? []), item],
+      }));
+
+      if (activeRef.current !== key) {
+        setUnread((previous) => ({
+          ...previous,
+          [key]: (previous[key] ?? 0) + 1,
+        }));
+      }
+    },
+    [],
+  );
+
+  // Add ICE candidates that arrived before the remote SDP description.
+  const addPendingIceCandidates = useCallback(
+    async (peerConnection: RTCPeerConnection) => {
+      const remoteSocketId = remoteSocketIdRef.current;
+
+      const matchingCandidates = pendingIceCandidatesRef.current.filter(
+        (item) => item.senderSocketId === remoteSocketId,
+      );
+
+      pendingIceCandidatesRef.current =
+        pendingIceCandidatesRef.current.filter(
+          (item) => item.senderSocketId !== remoteSocketId,
+        );
+
+      for (const item of matchingCandidates) {
+        try {
+          await peerConnection.addIceCandidate(item.candidate);
+        } catch (error) {
+          console.error("Failed to add buffered ICE candidate:", error);
+        }
+      }
+    },
+    [],
+  );
+
+  // Clean up both local and remote call resources.
+  const cleanupCall = useCallback((notifyPeer = false) => {
+    const remoteSocketId = remoteSocketIdRef.current;
+
+    if (notifyPeer && remoteSocketId && socket.connected) {
+      socket.emit("hangup_call", {
+        targetSocketId: remoteSocketId,
+      });
+    }
+
+    localStreamRef.current?.getTracks().forEach((track) => track.stop());
+    localStreamRef.current = null;
+
+    peerConnectionRef.current?.close();
+    peerConnectionRef.current = null;
+
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.srcObject = null;
+    }
+
+    incomingOfferRef.current = null;
+    pendingIceCandidatesRef.current = [];
+    remoteSocketIdRef.current = "";
+
+    setCallStatus("idle");
+  }, []);
+
+  const createPeerConnection = () => {
+    const peerConnection = new RTCPeerConnection({
+      iceServers: [
+        {
+          urls: "stun:stun.l.google.com:19302",
+        },
+      ],
+    });
+
+    peerConnectionRef.current = peerConnection;
+
+    // Receive remote audio.
+    peerConnection.ontrack = (event) => {
+      if (remoteAudioRef.current) {
+        remoteAudioRef.current.srcObject = event.streams[0];
+
+        remoteAudioRef.current.play().catch((error) => {
+          console.error("Remote audio playback failed:", error);
+        });
+      }
+    };
+
+    // Monitor connection state.
+    peerConnection.onconnectionstatechange = () => {
+      console.log("WebRTC state:", peerConnection.connectionState);
+
+      if (peerConnection.connectionState === "connected") {
+        setCallStatus("connected");
+      }
+
+      if (peerConnection.connectionState === "failed") {
+        console.error("WebRTC connection failed");
+        cleanupCall(false);
+      }
+    };
+
+    // Send ICE candidates to the other user.
+    peerConnection.onicecandidate = (event) => {
+      if (event.candidate && remoteSocketIdRef.current) {
+        socket.emit("ice_candidate", {
+          targetSocketId: remoteSocketIdRef.current,
+          candidate: event.candidate.toJSON(),
+        });
+      }
+    };
+
+    return peerConnection;
+  };
+
+  // Start an outgoing call.
+  const handleCall = async () => {
+    const target = targetSocketId.trim();
+
+    if (!target) {
+      alert("Please select a user to call");
+      return;
+    }
+
+    if (target === socket.id) {
+      alert("You cannot call yourself");
+      return;
+    }
+
+    if (!socket.connected) {
+      alert("Socket is disconnected");
+      return;
+    }
+
+    if (callStatus !== "idle") return;
+
+    try {
+      remoteSocketIdRef.current = target;
+      pendingIceCandidatesRef.current = [];
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+      });
+
+      localStreamRef.current = stream;
+
+      const peerConnection = createPeerConnection();
+
+      stream.getTracks().forEach((track) => {
+        peerConnection.addTrack(track, stream);
+      });
+
+      const offer = await peerConnection.createOffer();
+      await peerConnection.setLocalDescription(offer);
+
+      socket.emit("webrtc_offer", {
+        targetSocketId: target,
+        offer,
+      });
+
+      setCallStatus("outgoing");
+    } catch (error) {
+      console.error("Error starting call:", error);
+      cleanupCall(false);
+    }
+  };
+
+  // Accept an incoming call.
+  const handleAcceptCall = async () => {
+    try {
+      const offer = incomingOfferRef.current;
+      const target = remoteSocketIdRef.current;
+
+      if (!offer || !target) {
+        throw new Error("Incoming call information is missing");
+      }
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+      });
+
+      localStreamRef.current = stream;
+
+      const peerConnection = createPeerConnection();
+
+      await peerConnection.setRemoteDescription(offer);
+      await addPendingIceCandidates(peerConnection);
+
+      stream.getTracks().forEach((track) => {
+        peerConnection.addTrack(track, stream);
+      });
+
+      const answer = await peerConnection.createAnswer();
+      await peerConnection.setLocalDescription(answer);
+
+      socket.emit("webrtc_answer", {
+        targetSocketId: target,
+        answer,
+      });
+
+      console.log("WebRTC answer sent");
+    } catch (error) {
+      console.error("Error accepting call:", error);
+      cleanupCall(true);
+    }
+  };
+
   useEffect(() => {
     activeRef.current = active;
   }, [active]);
 
-  const appendMessage = useCallback((key: string, message: IncomingMessage) => {
-    const item: Message = {
-      ...message,
-      id: crypto.randomUUID(),
-      time: Date.now(),
-    };
-
-    setConversations((previous) => ({
-      ...previous,
-      [key]: [...(previous[key] ?? []), item],
-    }));
-
-    if (activeRef.current !== key) {
-      setUnread((previous) => ({
-        ...previous,
-        [key]: (previous[key] ?? 0) + 1,
-      }));
-    }
-  }, []);
-
+  // Socket event listeners.
   useEffect(() => {
     const onConnect = () => {
       setStatus("connected");
@@ -139,9 +346,13 @@ const App = () => {
       setCopiedId(false);
       pendingGlobal.current = [];
       pendingRooms.current = {};
+
+      cleanupCall(false);
     };
 
-    const onConnectError = () => setStatus("disconnected");
+    const onConnectError = () => {
+      setStatus("disconnected");
+    };
 
     const onPrivateMessage = (data: {
       senderSocketId: string;
@@ -167,8 +378,12 @@ const App = () => {
       setRooms((previous) =>
         previous.includes(data.room) ? previous : [...previous, data.room],
       );
+
       setActive(roomKey(data.room));
-      setUnread((previous) => ({ ...previous, [roomKey(data.room)]: 0 }));
+      setUnread((previous) => ({
+        ...previous,
+        [roomKey(data.room)]: 0,
+      }));
     };
 
     const onLeftRoom = (data: { room: string }) => {
@@ -183,6 +398,7 @@ const App = () => {
     const onRoomMessage = (data: { room: string; message: string }) => {
       const queue = pendingRooms.current[data.room] ?? [];
       const mine = queue[0] === data.message;
+
       if (mine) queue.shift();
 
       appendMessage(roomKey(data.room), {
@@ -191,64 +407,145 @@ const App = () => {
       });
     };
 
-    const handleIncomingCall = (data: { callerSocketId: string }) => {
-      console.log("Incoming call from:", data.callerSocketId);
+    // WebRTC offer received.
+    const handleWebRTCOffer = (data: {
+      callerSocketId: string;
+      offer: RTCSessionDescriptionInit;
+    }) => {
+      if (callStatus !== "idle") {
+        console.warn("Already handling a call");
+        return;
+      }
 
-      setCallStatus("incoming");
+      incomingOfferRef.current = data.offer;
+      remoteSocketIdRef.current = data.callerSocketId;
+
       setTargetSocketId(data.callerSocketId);
+      setCallStatus("incoming");
     };
 
-    const handleCallAccepted = (data: { receiverSocketId: string }) => {
-      console.log("Call accepted by:", data.receiverSocketId);
-      setCallStatus("outgoing");
+    // WebRTC answer received.
+    const handleWebRTCAnswer = async (data: {
+      receiverSocketId: string;
+      answer: RTCSessionDescriptionInit;
+    }) => {
+      if (data.receiverSocketId !== remoteSocketIdRef.current) return;
+
+      const peerConnection = peerConnectionRef.current;
+
+      if (!peerConnection) {
+        console.error("Peer connection not found");
+        return;
+      }
+
+      try {
+        await peerConnection.setRemoteDescription(data.answer);
+        await addPendingIceCandidates(peerConnection);
+
+        console.log("WebRTC answer received and applied");
+      } catch (error) {
+        console.error("Failed to apply WebRTC answer:", error);
+        cleanupCall(false);
+      }
     };
 
-    const handleCallRejected = (data: { receiverSocketId: string }) => {
-      console.log("Call rejected by:", data.receiverSocketId);
-      setCallStatus("idle");
+    // ICE candidate received.
+    const handleICECandidate = async (data: {
+      senderSocketId: string;
+      candidate: RTCIceCandidateInit;
+    }) => {
+      // Keep candidates that arrive before the offer is received.
+      if (!remoteSocketIdRef.current) {
+        pendingIceCandidatesRef.current.push({
+          senderSocketId: data.senderSocketId,
+          candidate: data.candidate,
+        });
+        return;
+      }
+
+      if (data.senderSocketId !== remoteSocketIdRef.current) return;
+
+      const peerConnection = peerConnectionRef.current;
+
+      if (!peerConnection || !peerConnection.remoteDescription) {
+        pendingIceCandidatesRef.current.push({
+          senderSocketId: data.senderSocketId,
+          candidate: data.candidate,
+        });
+        return;
+      }
+
+      try {
+        await peerConnection.addIceCandidate(data.candidate);
+        console.log("ICE candidate added");
+      } catch (error) {
+        console.error("Failed to add ICE candidate:", error);
+      }
+    };
+
+    // Remote user ended or rejected the call.
+    const handleRemoteHangup = (data: { callerSocketId: string }) => {
+      if (data.callerSocketId !== remoteSocketIdRef.current) return;
+
+      console.log("The other user ended the call");
+      cleanupCall(false);
     };
 
     socket.on("connect", onConnect);
     socket.on("disconnect", onDisconnect);
     socket.on("connect_error", onConnectError);
+
     socket.on("private_message_received", onPrivateMessage);
     socket.on("message_received", onGlobalMessage);
     socket.on("joined_room", onJoinedRoom);
     socket.on("left_room", onLeftRoom);
     socket.on("room_message_received", onRoomMessage);
-    socket.on("incoming_call", handleIncomingCall);
-    socket.on("call_accepted", handleCallAccepted);
-    socket.on("call_rejected", handleCallRejected);
 
-    if (socket.connected) onConnect();
-    else socket.connect();
+    socket.on("webrtc_offer", handleWebRTCOffer);
+    socket.on("webrtc_answer", handleWebRTCAnswer);
+    socket.on("ice_candidate", handleICECandidate);
+    socket.on("call_hangup", handleRemoteHangup);
+
+    if (socket.connected) {
+      onConnect();
+    } else {
+      socket.connect();
+    }
 
     return () => {
       socket.off("connect", onConnect);
       socket.off("disconnect", onDisconnect);
       socket.off("connect_error", onConnectError);
+
       socket.off("private_message_received", onPrivateMessage);
       socket.off("message_received", onGlobalMessage);
       socket.off("joined_room", onJoinedRoom);
       socket.off("left_room", onLeftRoom);
       socket.off("room_message_received", onRoomMessage);
-      socket.off("incoming_call", handleIncomingCall);
-      socket.off("call_accepted", handleCallAccepted);
-      socket.off("call_rejected", handleCallRejected);
+
+      socket.off("webrtc_offer", handleWebRTCOffer);
+      socket.off("webrtc_answer", handleWebRTCAnswer);
+      socket.off("ice_candidate", handleICECandidate);
+      socket.off("call_hangup", handleRemoteHangup);
 
       socket.disconnect();
     };
-  }, [appendMessage]);
+  }, [appendMessage, addPendingIceCandidates, cleanupCall]);
 
+  // Check whether the recipient socket is online.
   useEffect(() => {
     const target = targetSocketId.trim();
+
     if (!target || status !== "connected") return;
 
     let cancelled = false;
 
     socket.emit("check_socket", target, (response: { online: boolean }) => {
       if (!cancelled) {
-        setTargetCheck({ id: target, online: Boolean(response?.online) });
+        setTargetCheck({
+          id: target,
+          online: Boolean(response?.online),
+        });
       }
     });
 
@@ -261,7 +558,7 @@ const App = () => {
     try {
       localStorage.setItem("pulse-display-name", displayName);
     } catch {
-      // Storage is optional; the name still works for this session.
+      // Storage is optional.
     }
   }, [displayName]);
 
@@ -282,7 +579,13 @@ const App = () => {
     composerRef.current?.focus();
   }, [active]);
 
-  useEffect(() => () => window.clearTimeout(copyResetRef.current), []);
+  useEffect(
+    () => () => {
+      window.clearTimeout(copyResetRef.current);
+      cleanupCall(false);
+    },
+    [cleanupCall],
+  );
 
   const copySocketId = useCallback(async () => {
     if (!socketId) return;
@@ -293,10 +596,13 @@ const App = () => {
       helper.setAttribute("readonly", "");
       helper.style.position = "fixed";
       helper.style.opacity = "0";
+
       document.body.appendChild(helper);
       helper.select();
+
       const copied = document.execCommand("copy");
       helper.remove();
+
       return copied;
     };
 
@@ -308,15 +614,21 @@ const App = () => {
           await navigator.clipboard.writeText(socketId);
           copied = true;
         } catch {
-          // Fall back to selection-based copying below.
+          // Use fallback.
         }
       }
 
-      if (!copied && !fallbackCopy()) throw new Error("Copy was blocked");
+      if (!copied && !fallbackCopy()) {
+        throw new Error("Copy was blocked");
+      }
 
       setCopiedId(true);
       window.clearTimeout(copyResetRef.current);
-      copyResetRef.current = window.setTimeout(() => setCopiedId(false), 1600);
+
+      copyResetRef.current = window.setTimeout(
+        () => setCopiedId(false),
+        1600,
+      );
     } catch {
       setCopiedId(false);
     }
@@ -324,12 +636,17 @@ const App = () => {
 
   const selectConversation = (key: string) => {
     setActive(key);
-    setUnread((previous) => ({ ...previous, [key]: 0 }));
+    setUnread((previous) => ({
+      ...previous,
+      [key]: 0,
+    }));
   };
 
   const connectToSocket = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+
     if (!targetSocketId.trim()) return;
+
     selectConversation(PRIVATE_KEY);
   };
 
@@ -446,137 +763,10 @@ const App = () => {
           detail: "Send the first message to everyone in this room.",
         };
 
-  const addLocalTracks = (peerConnection: RTCPeerConnection) => {
-    const stream = localStreamRef.current;
-
-    if (!stream) {
-      throw new Error("Local microphone stream is not available");
-    }
-
-    stream.getTracks().forEach((track) => {
-      peerConnection.addTrack(track, stream);
-    });
-  };
-
-  const createPeerConnection = () => {
-    const peerConnection = new RTCPeerConnection({
-      iceServers: [
-        {
-          urls: "stun:stun.l.google.com:19302",
-        },
-      ],
-    });
-
-    peerConnectionRef.current = peerConnection;
-
-    // Receive remote audio
-    peerConnection.ontrack = (event) => {
-      if (remoteAudioRef.current) {
-        remoteAudioRef.current.srcObject = event.streams[0];
-
-        remoteAudioRef.current.play().catch((error) => {
-          console.error("Remote audio playback failed:", error);
-        });
-      }
-    };
-
-    // Monitor WebRTC connection state
-    peerConnection.onconnectionstatechange = () => {
-      console.log("WebRTC state:", peerConnection.connectionState);
-
-      if (peerConnection.connectionState === "connected") {
-        setCallStatus("connected");
-      }
-
-      if (
-        peerConnection.connectionState === "failed" ||
-        peerConnection.connectionState === "closed"
-      ) {
-        setCallStatus("idle");
-      }
-    };
-
-    // Send ICE candidates to the other user
-    peerConnection.onicecandidate = (event) => {
-      if (event.candidate) {
-        socket.emit("ice_candidate", {
-          targetSocketId: targetSocketId.trim(),
-          candidate: event.candidate.toJSON(),
-        });
-      }
-    };
-
-    return peerConnection;
-  };
-
-  const handleCall = async () => {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-      });
-
-      localStreamRef.current = stream;
-
-      const peerConnection = createPeerConnection();
-
-      addLocalTracks(peerConnection);
-
-      // SDP offer will be created and sent in the next step.
-
-      socket.emit("call_user", {
-        targetSocketId: targetSocketId.trim(),
-      });
-
-      setCallStatus("outgoing");
-    } catch (error) {
-      console.error("Error starting call:", error);
-
-      localStreamRef.current?.getTracks().forEach((track) => {
-        track.stop();
-      });
-
-      localStreamRef.current = null;
-      peerConnectionRef.current?.close();
-      peerConnectionRef.current = null;
-    }
-  };
-
-  const handleAcceptCall = async () => {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-      });
-
-      localStreamRef.current = stream;
-
-      const peerConnection = createPeerConnection();
-
-      addLocalTracks(peerConnection);
-
-      // SDP offer processing and answer creation will be added next.
-
-      socket.emit("accept_call", {
-        callerSocketId: targetSocketId.trim(),
-      });
-
-      // The call is accepted, but WebRTC is not connected yet.
-      setCallStatus("incoming");
-    } catch (error) {
-      console.error("Error accepting call:", error);
-
-      localStreamRef.current?.getTracks().forEach((track) => {
-        track.stop();
-      });
-
-      localStreamRef.current = null;
-      peerConnectionRef.current?.close();
-      peerConnectionRef.current = null;
-    }
-  };
-
   return (
     <div className="app">
       <audio ref={remoteAudioRef} autoPlay />
+
       <aside className="sidebar">
         <div className="brand">
           <span className="brand__mark">
@@ -616,9 +806,7 @@ const App = () => {
               className={`copy-id ${copiedId ? "is-copied" : ""}`}
               onClick={copySocketId}
               disabled={!socketId}
-              title={
-                copiedId ? "Copied to clipboard" : `Copy Socket ID: ${socketId}`
-              }
+              title={copiedId ? "Copied to clipboard" : `Copy Socket ID: ${socketId}`}
               aria-label={copiedId ? "Socket ID copied" : "Copy my Socket ID"}
             >
               {copiedId ? <CheckIcon size={15} /> : <CopyIcon size={15} />}
@@ -637,11 +825,7 @@ const App = () => {
                 aria-label="Paste recipient Socket ID"
                 maxLength={64}
               />
-              <button
-                type="submit"
-                disabled={!targetSocketId.trim()}
-                title="Open private chat"
-              >
+              <button type="submit" disabled={!targetSocketId.trim()}>
                 Connect
               </button>
             </form>
@@ -777,9 +961,7 @@ const App = () => {
                 aria-label="Recipient Socket ID"
               />
               {targetSocketId.trim() && (
-                <span
-                  className={`target-status target-status--${targetStatus}`}
-                >
+                <span className={`target-status target-status--${targetStatus}`}>
                   <span className="target-status__dot" />
                   {targetStatusText}
                 </span>
@@ -792,14 +974,8 @@ const App = () => {
               {callStatus === "idle" && (
                 <button
                   className="call-button"
-                  onClick={() => {
-                    if (!targetSocketId.trim()) {
-                      alert("Please enter a recipient Socket ID.");
-                      return;
-                    }
-
-                    handleCall();
-                  }}
+                  disabled={!targetSocketId.trim() || status !== "connected"}
+                  onClick={handleCall}
                 >
                   Audio Call
                 </button>
@@ -808,7 +984,7 @@ const App = () => {
               {callStatus === "outgoing" && (
                 <button
                   className="call-button call-button--cancel"
-                  onClick={() => setCallStatus("idle")}
+                  onClick={() => cleanupCall(true)}
                 >
                   Cancel Call
                 </button>
@@ -822,12 +998,7 @@ const App = () => {
 
                   <button
                     className="call-button call-button--cancel"
-                    onClick={() => {
-                      socket.emit("reject_call", {
-                        callerSocketId: targetSocketId,
-                      });
-                      setCallStatus("idle");
-                    }}
+                    onClick={() => cleanupCall(true)}
                   >
                     Reject
                   </button>
@@ -835,7 +1006,15 @@ const App = () => {
               )}
 
               {callStatus === "connected" && (
-                <span className="call-status">Call accepted</span>
+                <div className="call-actions">
+                  <span className="call-status">Call connected</span>
+                  <button
+                    className="call-button call-button--cancel"
+                    onClick={() => cleanupCall(true)}
+                  >
+                    End Call
+                  </button>
+                </div>
               )}
             </>
           )}
@@ -884,7 +1063,9 @@ const App = () => {
                       {message.author === "you" ? displayName : "Guest"}
                     </strong>
                     <time>{timeFormatter.format(message.time)}</time>
-                    {message.echo && <span className="message__tag">echo</span>}
+                    {message.echo && (
+                      <span className="message__tag">echo</span>
+                    )}
                   </div>
                   <div className="message__bubble">{message.body}</div>
                 </div>
@@ -910,7 +1091,8 @@ const App = () => {
               aria-label="Message"
               rows={1}
               disabled={
-                status !== "connected" || (isPrivate && !targetSocketId.trim())
+                status !== "connected" ||
+                (isPrivate && !targetSocketId.trim())
               }
             />
 

@@ -142,4 +142,60 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       receiverSocketId: client.id,
     });
   }
+
+
+  @SubscribeMessage('webrtc_offer')
+  handleWebRTCOffer(
+    @MessageBody()
+    data: {
+      targerSocketId: string;
+      offer: RTCSessionDescriptionInit;
+    },
+    @ConnectedSocket() client: Socket,
+  ) {
+    this.server.to(data.targerSocketId).emit('webrtc_offer', {
+      callerSocketId: client.id,
+      offer: data.offer,
+    })
+  }
+
+  @SubscribeMessage('webrtc_answer')
+  handleWebRTCAnswer(
+    @MessageBody()
+    data: {
+      targetSocketId: string;
+      answer: RTCSessionDescriptionInit;
+    },
+    @ConnectedSocket() client: Socket,
+  ) {
+    this.server.to(data.targetSocketId).emit('webrtc_answer', {
+      receiverSocketId: client.id,
+      answer: data.answer
+    })
+  }
+
+  @SubscribeMessage('ice_candidate')
+  handleICECandidate(
+    @MessageBody()
+    data: {
+      targetSocketId: string;
+      candidate: RTCIceCandidateInit;
+    },
+    @ConnectedSocket() client: Socket,
+  ) {
+    this.server.to(data.targetSocketId).emit('ice_candidate', {
+      senderSocketId: client.id,
+      candidate: data.candidate,
+    })
+  }
+
+  @SubscribeMessage('hangup_call')
+  handleHangupCall(
+    @MessageBody() data: { targetSocketId: string },
+    @ConnectedSocket() client: Socket,
+  ) {
+    this.server.to(data.targetSocketId).emit('call_hangup', {
+      callerSocketId: client.id,
+    });
+  }
 }
