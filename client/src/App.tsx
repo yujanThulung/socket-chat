@@ -88,6 +88,8 @@ const App = () => {
   const [callStartedAt, setCallStartedAt] = useState<number | null>(null);
   const [callDuration, setCallDuration] = useState(0);
   const [currentTime, setCurrentTime] = useState(Date.now());
+  const [isTyping, setIsTyping] = useState(false);
+  const typingTimeoutRef = useRef<number | undefined>(undefined);
 
   const activeRef = useRef(active);
   const callStatusRef = useRef<CallStatus>("idle");
@@ -783,6 +785,20 @@ const App = () => {
     }
   };
 
+  const onDraftChange = (value: string) => {
+    setDraft(value);
+
+    // Simple typing indicator
+    if (value.length > 0 && !isTyping) {
+      setIsTyping(true);
+    }
+
+    window.clearTimeout(typingTimeoutRef.current);
+    typingTimeoutRef.current = window.setTimeout(() => {
+      setIsTyping(false);
+    }, 1000);
+  };
+
   const formatDuration = (seconds: number) => {
     const minutes = Math.floor(seconds / 60);
     const remainingSeconds = seconds % 60;
@@ -1269,7 +1285,7 @@ const App = () => {
             <textarea
               ref={composerRef}
               value={draft}
-              onChange={(event) => setDraft(event.target.value)}
+              onChange={(event) => onDraftChange(event.target.value)}
               onKeyDown={onComposerKeyDown}
               placeholder={composerPlaceholder}
               aria-label="Message"
