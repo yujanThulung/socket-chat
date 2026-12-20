@@ -612,48 +612,102 @@ const App = () => {
   useEffect(() => {
     if (callStatus !== "incoming") return;
 
+    // Try to load custom ringtone first, fallback to synthetic
+    const audio = new Audio('/ringtone.mp3');
     let audioContext: AudioContext | null = null;
     let interval: number | undefined;
+    let usingSyntheticRingtone = false;
 
-    const playTone = () => {
+    const playPhoneRing = () => {
       if (!audioContext || audioContext.state !== "running") return;
 
-      const oscillator = audioContext.createOscillator();
-      const gain = audioContext.createGain();
+      // Create a more realistic phone ring with two tones
+      const time = audioContext.currentTime;
 
-      oscillator.type = "sine";
-      oscillator.frequency.value = 440;
-      gain.gain.setValueAtTime(0.0001, audioContext.currentTime);
-      gain.gain.exponentialRampToValueAtTime(
-        0.12,
-        audioContext.currentTime + 0.03,
-      );
-      gain.gain.exponentialRampToValueAtTime(
-        0.0001,
-        audioContext.currentTime + 0.35,
-      );
+      // First tone (higher pitch)
+      const osc1 = audioContext.createOscillator();
+      const gain1 = audioContext.createGain();
+      osc1.type = "sine";
+      osc1.frequency.value = 480; // Hz
+      gain1.gain.setValueAtTime(0, time);
+      gain1.gain.linearRampToValueAtTime(0.15, time + 0.05);
+      gain1.gain.linearRampToValueAtTime(0, time + 0.4);
+      osc1.connect(gain1);
+      gain1.connect(audioContext.destination);
+      osc1.start(time);
+      osc1.stop(time + 0.4);
 
-      oscillator.connect(gain);
-      gain.connect(audioContext.destination);
+      // Second tone (lower pitch)
+      const osc2 = audioContext.createOscillator();
+      const gain2 = audioContext.createGain();
+      osc2.type = "sine";
+      osc2.frequency.value = 440; // Hz
+      gain2.gain.setValueAtTime(0, time);
+      gain2.gain.linearRampToValueAtTime(0.15, time + 0.05);
+      gain2.gain.linearRampToValueAtTime(0, time + 0.4);
+      osc2.connect(gain2);
+      gain2.connect(audioContext.destination);
+      osc2.start(time);
+      osc2.stop(time + 0.4);
 
-      oscillator.start();
-      oscillator.stop(audioContext.currentTime + 0.36);
+      // Repeat the dual tone after a short pause
+      const osc3 = audioContext.createOscillator();
+      const gain3 = audioContext.createGain();
+      osc3.type = "sine";
+      osc3.frequency.value = 480;
+      gain3.gain.setValueAtTime(0, time + 0.5);
+      gain3.gain.linearRampToValueAtTime(0.15, time + 0.55);
+      gain3.gain.linearRampToValueAtTime(0, time + 0.9);
+      osc3.connect(gain3);
+      gain3.connect(audioContext.destination);
+      osc3.start(time + 0.5);
+      osc3.stop(time + 0.9);
+
+      const osc4 = audioContext.createOscillator();
+      const gain4 = audioContext.createGain();
+      osc4.type = "sine";
+      osc4.frequency.value = 440;
+      gain4.gain.setValueAtTime(0, time + 0.5);
+      gain4.gain.linearRampToValueAtTime(0.15, time + 0.55);
+      gain4.gain.linearRampToValueAtTime(0, time + 0.9);
+      osc4.connect(gain4);
+      gain4.connect(audioContext.destination);
+      osc4.start(time + 0.5);
+      osc4.stop(time + 0.9);
     };
 
-    try {
-      audioContext = new AudioContext();
+    const startSyntheticRingtone = () => {
+      usingSyntheticRingtone = true;
+      try {
+        audioContext = new AudioContext();
+        audioContext.resume().then(() => {
+          playPhoneRing();
+          interval = window.setInterval(playPhoneRing, 2000); // Ring every 2 seconds
+        });
+      } catch (error) {
+        console.error("Unable to start synthetic ringtone:", error);
+      }
+    };
 
-      audioContext.resume().then(() => {
-        playTone();
-        interval = window.setInterval(playTone, 1100);
-      });
-    } catch (error) {
-      console.error("Unable to start ringtone:", error);
-    }
+    // Try to play the audio file first
+    audio.loop = true;
+    audio.volume = 0.6;
+    
+    audio.play().catch(() => {
+      // If audio file doesn't exist or fails, use synthetic ringtone
+      console.log("Custom ringtone not found, using synthetic ringtone");
+      startSyntheticRingtone();
+    });
 
     return () => {
-      if (interval) window.clearInterval(interval);
-      audioContext?.close();
+      // Cleanup
+      audio.pause();
+      audio.currentTime = 0;
+      
+      if (usingSyntheticRingtone) {
+        if (interval) window.clearInterval(interval);
+        audioContext?.close();
+      }
     };
   }, [callStatus]);
 
