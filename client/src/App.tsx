@@ -58,9 +58,7 @@ const readStorage = (key: string, fallback: string) => {
 const App = () => {
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
 
-  const [userCode, setUserCode] = useState(() =>
-    readStorage("pulse-user-code", "1001"),
-  );
+  const [userCode, setUserCode] = useState("");
   const [targetUserCode, setTargetUserCode] = useState("");
 
   const [active, setActive] = useState(GLOBAL_KEY);
@@ -363,15 +361,6 @@ const App = () => {
     activeRef.current = active;
   }, [active]);
 
-  // Register this browser with its 4-digit user code.
-  useEffect(() => {
-    try {
-      localStorage.setItem("pulse-user-code", userCode);
-    } catch {
-      // Storage is optional.
-    }
-  }, [userCode]);
-
   useEffect(() => {
     try {
       localStorage.setItem("pulse-display-name", displayName);
@@ -384,18 +373,6 @@ const App = () => {
   useEffect(() => {
     const onConnect = () => {
       setStatus("connected");
-
-      socket.emit("register_user", userCode, (response: {
-        success: boolean;
-        message?: string;
-      }) => {
-        if (!response?.success) {
-          console.error("User registration failed:", response?.message);
-        } else {
-          console.log("Registered user code:", userCode);
-        }
-      });
-
       console.log("Socket connected:", socket.id);
     };
 
@@ -410,6 +387,17 @@ const App = () => {
     const onConnectError = (error: Error) => {
       console.error("Socket connection error:", error);
       setStatus("disconnected");
+    };
+
+    const onUserCodeAssigned = (data: { userCode: string }) => {
+      console.log("Assigned user code:", data.userCode);
+      setUserCode(data.userCode);
+      
+      try {
+        localStorage.setItem("pulse-user-code", data.userCode);
+      } catch {
+        // Storage is optional
+      }
     };
 
     const onPrivateMessage = (data: { message: string }) => {
@@ -536,6 +524,7 @@ const App = () => {
     socket.on("connect", onConnect);
     socket.on("disconnect", onDisconnect);
     socket.on("connect_error", onConnectError);
+    socket.on("user_code_assigned", onUserCodeAssigned);
 
     socket.on("private_message_received", onPrivateMessage);
     socket.on("message_received", onGlobalMessage);
@@ -558,6 +547,7 @@ const App = () => {
       socket.off("connect", onConnect);
       socket.off("disconnect", onDisconnect);
       socket.off("connect_error", onConnectError);
+      socket.off("user_code_assigned", onUserCodeAssigned);
 
       socket.off("private_message_received", onPrivateMessage);
       socket.off("message_received", onGlobalMessage);
@@ -573,7 +563,6 @@ const App = () => {
       socket.disconnect();
     };
   }, [
-    userCode,
     appendMessage,
     addPendingIceCandidates,
     cleanupCall,
@@ -874,17 +863,14 @@ const App = () => {
         </div>
 
         <div className="user-code-panel">
-          <label htmlFor="my-user-code">Your code (share this)</label>
+          <label htmlFor="my-user-code">Your code (auto-assigned)</label>
           <div className="user-code-display">
             <input
               id="my-user-code"
-              value={userCode}
+              value={userCode || "----"}
               maxLength={4}
-              inputMode="numeric"
-              onChange={(event) =>
-                setUserCode(event.target.value.replace(/\D/g, "").slice(0, 4))
-              }
-              disabled={status === "connected"}
+              readOnly
+              disabled={status !== "connected"}
             />
             {status === "connected" && userCode.length === 4 && (
               <button

@@ -20,13 +20,63 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @WebSocketServer()
   server!: Server;
 
+  // Track assigned user codes
+  private assignedCodes = new Set<string>();
+  private nextCode = 1001;
+
   // Connection events
   handleConnection(client: Socket) {
     console.log('Client connected:', client.id);
+    
+    // Auto-assign a unique 4-digit code
+    const userCode = this.assignUniqueCode();
+    client.data.userCode = userCode;
+    client.join(`user:${userCode}`);
+    
+    console.log(`Auto-assigned code ${userCode} to ${client.id}`);
+    
+    // Send the assigned code to the client
+    client.emit('user_code_assigned', { userCode });
   }
 
   handleDisconnect(client: Socket) {
     console.log('Client disconnected:', client.id);
+    
+    // Release the user code
+    const userCode = client.data.userCode;
+    if (userCode) {
+      this.assignedCodes.delete(userCode);
+      console.log(`Released code ${userCode}`);
+    }
+  }
+
+  // Assign a unique 4-digit code
+  private assignUniqueCode(): string {
+    // Try sequential codes first
+    while (this.nextCode <= 9999) {
+      const code = String(this.nextCode).padStart(4, '0');
+      this.nextCode++;
+      
+      if (!this.assignedCodes.has(code)) {
+        this.assignedCodes.add(code);
+        return code;
+      }
+    }
+    
+    // If all sequential codes are taken, try random codes
+    for (let attempt = 0; attempt < 1000; attempt++) {
+      const code = String(Math.floor(1000 + Math.random() * 9000));
+      
+      if (!this.assignedCodes.has(code)) {
+        this.assignedCodes.add(code);
+        return code;
+      }
+    }
+    
+    // Fallback: use timestamp-based code (should never happen)
+    const code = String(Date.now() % 10000).padStart(4, '0');
+    this.assignedCodes.add(code);
+    return code;
   }
 
   // Check whether a pasted Socket ID belongs to a connected client
@@ -209,23 +259,6 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     this.server.to(`user:${data.targetUserCode}`).emit('call_hangup', {
       callerUserCode: callerUserCode,
     });
-  }
-
-  @SubscribeMessage('register_user')
-  handleRegisterUser(
-    @MessageBody() userCode: string,
-    @ConnectedSocket() client: Socket,
-  ) {
-    if (!/^\d{4}$/.test(userCode)) {
-      return { success: false, message: 'User code must be 4 digits' };
-    }
-
-    client.data.userCode = userCode;
-    client.join(`user:${userCode}`);
-
-    console.log(`${userCode} registered with socket ${client.id}`);
-
-    return { success: true, userCode };
   }
 
   @SubscribeMessage('check_user_code')
