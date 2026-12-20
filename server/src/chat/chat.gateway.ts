@@ -148,12 +148,12 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   handleWebRTCOffer(
     @MessageBody()
     data: {
-      targerSocketId: string;
+      targetSocketId: string;
       offer: RTCSessionDescriptionInit;
     },
     @ConnectedSocket() client: Socket,
   ) {
-    this.server.to(data.targerSocketId).emit('webrtc_offer', {
+    this.server.to(data.targetSocketId).emit('webrtc_offer', {
       callerSocketId: client.id,
       offer: data.offer,
     })
@@ -168,10 +168,14 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     },
     @ConnectedSocket() client: Socket,
   ) {
+    console.log('WebRTC answer:', client.id, '->', data.targetSocketId);
+
     this.server.to(data.targetSocketId).emit('webrtc_answer', {
       receiverSocketId: client.id,
-      answer: data.answer
-    })
+      answer: data.answer,
+    });
+
+    return { delivered: true };
   }
 
   @SubscribeMessage('ice_candidate')
@@ -186,7 +190,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     this.server.to(data.targetSocketId).emit('ice_candidate', {
       senderSocketId: client.id,
       candidate: data.candidate,
-    })
+    });
   }
 
   @SubscribeMessage('hangup_call')
