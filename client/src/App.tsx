@@ -57,7 +57,6 @@ const readStorage = (key: string, fallback: string) => {
 
 const App = () => {
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
-  const [socketId, setSocketId] = useState("");
 
   const [userCode, setUserCode] = useState(() =>
     readStorage("pulse-user-code", "1001"),
@@ -385,7 +384,6 @@ const App = () => {
   useEffect(() => {
     const onConnect = () => {
       setStatus("connected");
-      setSocketId(socket.id ?? "");
 
       socket.emit("register_user", userCode, (response: {
         success: boolean;
@@ -403,7 +401,6 @@ const App = () => {
 
     const onDisconnect = () => {
       setStatus("disconnected");
-      setSocketId("");
       setCopiedId(false);
       pendingGlobal.current = [];
       pendingRooms.current = {};
@@ -696,22 +693,6 @@ const App = () => {
     [cleanupCall],
   );
 
-  const copySocketId = useCallback(async () => {
-    if (!socketId) return;
-
-    try {
-      await navigator.clipboard.writeText(socketId);
-      setCopiedId(true);
-      window.clearTimeout(copyResetRef.current);
-      copyResetRef.current = window.setTimeout(
-        () => setCopiedId(false),
-        1600,
-      );
-    } catch {
-      setCopiedId(false);
-    }
-  }, [socketId]);
-
   const selectConversation = (key: string) => {
     setActive(key);
     setUnread((previous) => ({ ...previous, [key]: 0 }));
@@ -879,7 +860,7 @@ const App = () => {
             onClick={() => {
               if (status !== "connected") socket.connect();
             }}
-            title={status === "connected" ? `Socket ${socketId}` : "Reconnect"}
+            title={status === "connected" ? "Connected to server" : "Reconnect"}
           >
             <span className="connection__dot" />
             <span>
@@ -890,57 +871,71 @@ const App = () => {
                   : "Disconnected"}
             </span>
           </button>
-
-          {status === "connected" && (
-            <button
-              type="button"
-              className={`copy-id ${copiedId ? "is-copied" : ""}`}
-              onClick={copySocketId}
-              title="Copy technical Socket ID"
-              aria-label="Copy technical Socket ID"
-            >
-              {copiedId ? <CheckIcon size={15} /> : <CopyIcon size={15} />}
-              <span>{copiedId ? "Copied" : "Copy ID"}</span>
-            </button>
-          )}
         </div>
 
         <div className="user-code-panel">
-          <label htmlFor="my-user-code">Your 4-digit code</label>
-          <input
-            id="my-user-code"
-            value={userCode}
-            maxLength={4}
-            inputMode="numeric"
-            onChange={(event) =>
-              setUserCode(event.target.value.replace(/\D/g, "").slice(0, 4))
-            }
-            disabled={status === "connected"}
-          />
-          <small>Use this code on another device to reach you.</small>
+          <label htmlFor="my-user-code">Your code (share this)</label>
+          <div className="user-code-display">
+            <input
+              id="my-user-code"
+              value={userCode}
+              maxLength={4}
+              inputMode="numeric"
+              onChange={(event) =>
+                setUserCode(event.target.value.replace(/\D/g, "").slice(0, 4))
+              }
+              disabled={status === "connected"}
+            />
+            {status === "connected" && userCode.length === 4 && (
+              <button
+                type="button"
+                className="copy-code-btn"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(userCode);
+                    setCopiedId(true);
+                    window.clearTimeout(copyResetRef.current);
+                    copyResetRef.current = window.setTimeout(
+                      () => setCopiedId(false),
+                      1600,
+                    );
+                  } catch {
+                    setCopiedId(false);
+                  }
+                }}
+                title="Copy your code"
+              >
+                {copiedId ? <CheckIcon size={16} /> : <CopyIcon size={16} />}
+              </button>
+            )}
+          </div>
+          <small>Share this code so others can reach you</small>
         </div>
 
         {!isPrivate && (
-          <form className="target-form" onSubmit={connectToUser}>
-            <input
-              value={targetUserCode}
-              onChange={(event) =>
-                setTargetUserCode(
-                  event.target.value.replace(/\D/g, "").slice(0, 4),
-                )
-              }
-              placeholder="Enter 4-digit user code"
-              aria-label="Recipient user code"
-              maxLength={4}
-              inputMode="numeric"
-            />
-            <button type="submit" disabled={!/^\d{4}$/.test(targetUserCode)}>
-              Connect
-            </button>
-          </form>
+          <div className="connect-section">
+            <label>Connect to someone</label>
+            <form className="target-form" onSubmit={connectToUser}>
+              <input
+                value={targetUserCode}
+                onChange={(event) =>
+                  setTargetUserCode(
+                    event.target.value.replace(/\D/g, "").slice(0, 4),
+                  )
+                }
+                placeholder="Enter their code"
+                aria-label="Recipient user code"
+                maxLength={4}
+                inputMode="numeric"
+              />
+              <button type="submit" disabled={!/^\d{4}$/.test(targetUserCode)}>
+                <SendIcon size={16} />
+              </button>
+            </form>
+          </div>
         )}
 
-        {targetUserCode.trim() && (
+        {!isPrivate && targetUserCode.trim() && (
           <p className={`target-status target-status--${targetStatus}`}>
             <span className="target-status__dot" />
             {targetStatusText}
