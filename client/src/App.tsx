@@ -87,7 +87,6 @@ const App = () => {
   const [callStatus, setCallStatus] = useState<CallStatus>("idle");
   const [callStartedAt, setCallStartedAt] = useState<number | null>(null);
   const [callDuration, setCallDuration] = useState(0);
-  const [currentTime, setCurrentTime] = useState(Date.now());
   const [isTyping, setIsTyping] = useState(false);
   const typingTimeoutRef = useRef<number | undefined>(undefined);
 
